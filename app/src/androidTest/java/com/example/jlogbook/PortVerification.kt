@@ -133,6 +133,36 @@ class PortVerification {
         }
     }
 
+    @Test fun reviewingDuplicateFlightsKeepsTheChosenRecordAcrossBackupAndSync() {
+        val start = LocalDate.of(2025, 9, 13).apple()
+        fun sector(number: String, offset: Long, registration: String) = sample(number).raw.apply {
+            remove("loggedBlock")
+            put("offBlock", start + offset).put("onBlock", start + offset + 6000)
+            put("registration", registration)
+        }
+        val original = sector("JQ526", 0, "VH-ABC")
+        val preferred = sector("JQ526H", 420, "VH-XYZ")
+        val separate = sector("JQ526", 8100, "VH-ABC")
+        val stale = emptyBook().put("flights", JSONArray(listOf(original, preferred, separate)))
+
+        val duplicates = duplicateFlights(effectiveEntries(stale)) { it }
+        val pair = duplicates.single()
+        val resolved = resolveDuplicateFlight(stale, pair, preferred.text("id"))
+        val restored = validatedBackup(JSONObject(backup(resolved).toString()))
+        val preEdit = preferred.copy().put("registration", "VH-OLD")
+        val roster = editBook(stale, listOf(Entry(false, preEdit)), updateExisting = true)
+        val synced = reconcileWebRecords(restored, roster)
+        assertTrue(synced.conflicts.isEmpty())
+        val current = effectiveEntries(synced.book)
+        assertEquals(setOf(preferred.text("id"), separate.text("id")), current.map(Entry::id).toSet())
+        assertEquals("VH-XYZ", current.first { it.id == preferred.text("id") }.registration)
+        assertTrue(duplicateFlights(current) { it }.isEmpty())
+        assertTrue(synced.book.list("flightCorrections").any { it.text("discardedDuplicateID") == original.text("id") })
+
+        val opposite = resolveDuplicateFlight(stale, pair, original.text("id"))
+        assertTrue(runCatching { reconcileWebRecords(resolved, opposite) }.isFailure)
+    }
+
     @Test fun callsignAircraftHistoryUsesLatestTypeOnTheFlightDate() {
         val early = sample("JQ526H")
         val later = early.copy(raw = early.raw.copy().put("aircraftType", "A321 NEO")

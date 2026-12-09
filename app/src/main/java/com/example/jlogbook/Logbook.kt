@@ -226,6 +226,32 @@ internal fun reconcileWebRecords(
     if (opening != null) result.book.put("openingBalance", opening)
     return result.copy(flightAliases = aliases)
 }
+internal fun resolveDuplicateFlight(book: JSONObject, pair: DuplicateFlightPair, keepID: String): JSONObject {
+    require(keepID in pair.ids && pair.first.id != pair.second.id)
+    val active = effectiveEntries(book).associateBy(Entry::key)
+    require(listOf(pair.first, pair.second).all { active[it.key]?.raw.same(it.raw) }) {
+        "One of these flights changed. Reopen duplicate review to see the latest versions."
+    }
+    val winner = if (pair.first.id == keepID) pair.first else pair.second
+    val loser = if (pair.first.id == keepID) pair.second else pair.first
+    val updated = book.copy()
+    updated.getJSONArray("flightCorrections").put(
+        correction(winner.raw, "Kept after duplicate flight review.", userEdited = true)
+            .put("discardedDuplicateID", loser.id)
+    )
+    return updated.put("deletedFlightIDs", JSONArray((book.deletedFlightIDs() + loser.id).sorted()))
+}
+
+private fun checkDuplicateChoices(local: JSONObject, remote: JSONObject) {
+    val saved = local.list("flightCorrections").mapNotNull { change ->
+        val discarded = change.text("discardedDuplicateID").takeIf(String::isNotBlank) ?: return@mapNotNull null
+        change.objectValue("replacement").text("id") to discarded
+    }.toSet()
+    require(remote.list("flightCorrections").none { change ->
+        (change.text("discardedDuplicateID") to change.objectValue("replacement").text("id")) in saved
+    }) { "Two copies of the logbook kept different flights from the same duplicate pair. Both logbooks were kept." }
+}
+
 internal fun correction(entry: JSONObject, reason: String? = null, userEdited: Boolean? = null) = json(
     "id" to uuid(), "replacement" to entry, "recordedAt" to Instant.now().apple()
 ).apply {
@@ -250,6 +276,7 @@ internal fun reconcile(
     require(local.text("identifier").equals(remote.text("identifier"), ignoreCase = true)) {
         "This device is connected to a different logbook."
     }
+    checkDuplicateChoices(local, remote)
     val result = emptyBook(local.text("identifier"))
     val conflicts = mutableListOf<EntryConflict>()
     val deleted = local.deletedFlightIDs() + remote.deletedFlightIDs()
@@ -276,8 +303,15 @@ internal fun reconcile(
             val rIds = r.map { it.text("id").lowercase() }.toSet()
             require(r.all { revision ->
                 val prior = lById[revision.text("id").lowercase()] ?: return@all true
-                prior.same(revision) || (!prior.has("userEdited") || !revision.has("userEdited")) &&
-                    prior.copy().apply { remove("userEdited") }.same(revision.copy().apply { remove("userEdited") })
+                if (prior.same(revision)) return@all true
+                val compatibleMarkers = listOf("userEdited", "discardedDuplicateID").all { key ->
+                    prior.isNull(key) || revision.isNull(key) || prior.opt(key) == revision.opt(key)
+                }
+                fun withoutMarkers(item: JSONObject) = item.copy().apply {
+                    remove("userEdited")
+                    remove("discardedDuplicateID")
+                }
+                compatibleMarkers && withoutMarkers(prior).same(withoutMarkers(revision))
             }) {
                 "Two corrections share an ID and have different contents."
             }

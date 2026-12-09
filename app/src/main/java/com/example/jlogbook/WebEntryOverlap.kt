@@ -74,18 +74,12 @@ internal fun webEntryAliases(
     val remoteIndex = index(remote)
     val targets = mutableMapOf<String, MutableSet<String>>()
     val sources = mutableMapOf<String, MutableSet<String>>()
-    for ((evidence, candidates) in index(local)) {
-        val matches = remoteIndex[evidence] ?: continue
+    for ((evidence, indexedCandidates) in index(local)) {
+        val candidates = indexedCandidates.filter { it.id !in remoteIDs }
+        val matches = remoteIndex[evidence]?.filter { it.id !in localIDs } ?: continue
         if (evidence !is SyncEvidence.OverlappingFlight && (candidates.size != 1 || matches.size != 1)) continue
         for (lhs in candidates) for (rhs in matches) {
-            if (lhs.id in remoteIDs || rhs.id in localIDs) continue
-            if (evidence is SyncEvidence.DatedFlight && lhs.off != null && rhs.off != null) continue
-            if (evidence is SyncEvidence.TimedFlight || evidence is SyncEvidence.OverlappingFlight) {
-                val number = syncNumber(lhs.number)
-                val other = syncNumber(rhs.number)
-                if (number.isNotEmpty() && other.isNotEmpty() && number != other) continue
-                if (evidence is SyncEvidence.OverlappingFlight && !nearbyFlightBlocks(lhs, rhs)) continue
-            }
+            if (!compatibleFlightEvidence(evidence, lhs, rhs)) continue
             targets.getOrPut(lhs.id) { mutableSetOf() } += rhs.id
             sources.getOrPut(rhs.id) { mutableSetOf() } += lhs.id
         }
@@ -96,6 +90,52 @@ internal fun webEntryAliases(
     }.toMap()
 }
 
+private fun compatibleFlightEvidence(evidence: SyncEvidence, lhs: Entry, rhs: Entry): Boolean {
+    if (evidence is SyncEvidence.DatedFlight) return lhs.off == null || rhs.off == null
+    if (evidence !is SyncEvidence.TimedFlight && evidence !is SyncEvidence.OverlappingFlight) return true
+    val number = syncNumber(lhs.number)
+    val other = syncNumber(rhs.number)
+    return (number.isEmpty() || other.isEmpty() || number == other) &&
+        (evidence !is SyncEvidence.OverlappingFlight || nearbyFlightBlocks(lhs, rhs))
+}
+
+internal data class DuplicateFlightPair(val first: Entry, val second: Entry) {
+    val ids get() = listOf(first.id, second.id).sorted()
+}
+
+internal fun duplicateFlights(entries: List<Entry>, airport: (String) -> String): List<DuplicateFlightPair> {
+    val index = entries.filter { !it.simulator }.flatMap { entry ->
+        entry.syncEvidence(airport).map { evidence -> evidence to entry }
+    }.groupBy({ it.first }, { it.second })
+    return buildMap {
+        for ((evidence, candidates) in index) {
+            for (offset in candidates.indices) {
+                val first = candidates[offset]
+                for (second in candidates.subList(offset + 1, candidates.size)) {
+                    if (compatibleFlightEvidence(evidence, first, second)) {
+                        val pair = DuplicateFlightPair(first, second)
+                        put(pair.ids, pair)
+                    }
+                }
+            }
+        }
+    }.values.sortedByDescending { it.first.off ?: it.first.date?.atStartOfDay()?.toInstant(ZoneOffset.UTC) }
+}
+
+private fun syncFlightAliases(
+    local: List<JSONObject>, remote: List<JSONObject>, deleted: Set<String>, airport: (String) -> String
+): Map<String, String> {
+    if (deleted.isEmpty()) return webEntryAliases(local, remote, false, airport)
+    val live = webEntryAliases(local.filter { it.text("id") !in deleted },
+        remote.filter { it.text("id") !in deleted }, false, airport)
+    val localIDs = local.map { it.text("id") }.toSet()
+    val remoteIDs = remote.map { it.text("id") }.toSet()
+    val targets = live.values.toSet()
+    val matched = live.filter { (source, target) -> source !in remoteIDs && target !in localIDs }
+    return matched + webEntryAliases(local, remote, false, airport)
+        .filter { (source, target) -> source !in matched && target !in targets }
+}
+
 internal fun reidentifyWebEntries(local: JSONObject, remote: JSONObject, airport: (String) -> String):
     Pair<JSONObject, Map<String, String>> {
     val aligned = local.copy()
@@ -104,7 +144,8 @@ internal fun reidentifyWebEntries(local: JSONObject, remote: JSONObject, airport
         val collection = if (simulator) "simulatorFlights" else "flights"
         val corrections = if (simulator) "simulatorCorrections" else "flightCorrections"
         val entries = local.list(collection)
-        val aliases = webEntryAliases(entries, remote.list(collection), simulator, airport)
+        val aliases = if (simulator) webEntryAliases(entries, remote.list(collection), true, airport)
+        else syncFlightAliases(entries, remote.list(collection), local.deletedFlightIDs() + remote.deletedFlightIDs(), airport)
         if (!simulator) flightAliases = aliases
         if (aliases.isEmpty()) continue
         fun reidentify(entry: JSONObject) = aliases[entry.text("id")]?.let { entry.copy().put("id", it) } ?: entry

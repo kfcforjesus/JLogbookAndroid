@@ -218,6 +218,14 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         onDone()
     }
 
+    fun duplicateFlightPairs() = duplicateFlights(entries, regoLookup::airport)
+
+    fun resolveDuplicate(pair: DuplicateFlightPair, keepID: String, onDone: () -> Unit) = save("Review duplicates") {
+        commit(resolveDuplicateFlight(book, pair, keepID))
+        toast = "Duplicate resolved"
+        onDone()
+    }
+
     fun deleteFlight(entry: Entry, onDone: () -> Unit) = save("Delete flight") {
         require(!entry.simulator)
         val deleted = book.deletedFlightIDs() + entry.id + listOf(entry.details.text("cwpSourceFlightID")).filter(String::isNotBlank)

@@ -54,6 +54,7 @@ import java.util.Locale
         if (upcoming) (upcomingEntries(state.book, now, state.entries) + completed).distinctBy { it.key } else completed
     }
     val count = all.count { it.review && !it.simulator && !it.raw.optBoolean("provisional") }
+    val duplicates = remember(state.entries) { state.duplicateFlightPairs().size }
     val query = search.trim()
     val visible = remember(all, query, incomplete) {
         all.filter { (query.isEmpty() || it.searchable.contains(query, ignoreCase = true)) &&
@@ -93,6 +94,10 @@ import java.util.Locale
                     years.clear()
                     months.clear()
                 }
+            }
+            if (duplicates > 0) {
+                ButtonTile("Review duplicates · $duplicates", "plane", primary = false,
+                    color = p.warning.copy(alpha = 0.10f), foreground = p.warning) { open(Screen("duplicates")) }
             }
             if (visible.isEmpty()) {
                 Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
@@ -267,6 +272,56 @@ import java.util.Locale
                     OpenRow("Restore earlier version", date, "clock") {
                         state.message = Message("Restore this version?", "The selected version will become the current entry.", "clock",
                             "Restore version", "Cancel", { state.restoreEntry(actual, version) {} })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable internal fun DuplicateFlightReview(state: LogbookState, close: () -> Unit) {
+    val p = PaletteNow.current
+    val pairs = remember(state.entries) { state.duplicateFlightPairs() }
+    var comparison by remember { mutableStateOf<DuplicateFlightPair?>(null) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    val review = comparison
+    Column(Modifier.fillMaxSize().background(p.canvas).navigationBarsPadding()) {
+        ModalHeader("Review duplicates", "plane", "Done", close)
+        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp),
+            contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (review == null) {
+                if (pairs.isEmpty()) item { Txt("No duplicates to review", 16, color = p.muted) }
+                items(pairs, key = { it.ids.joinToString(separator = "") }) { pair ->
+                    Panel {
+                        OpenRow(pair.first.number.ifBlank { "Flight" }, "${pair.first.route} · ${pair.first.date?.label().orEmpty()}", "plane") {
+                            selected = null
+                            comparison = pair
+                        }
+                    }
+                }
+            } else {
+                item {
+                    ButtonTile("Back to duplicates", primary = false) { comparison = null; selected = null }
+                    Spacer(Modifier.height(9.dp))
+                    Txt("Choose the correct record. JLogbook will keep it and remove the other copy from totals and linked devices.", 14, color = p.muted)
+                }
+                items(listOf(review.first, review.second), key = Entry::key) { flight ->
+                    Panel {
+                        PanelTitle(if (flight.id == review.first.id) "Flight A" else "Flight B", "plane")
+                        ValueRow("Flight", listOf(flight.number, flight.route).filter(String::isNotBlank).joinToString(" · "))
+                        ValueRow("Date (UTC)", flight.date?.label().orEmpty())
+                        ValueRow("Aircraft", listOf(flight.type, flight.registration).filter(String::isNotBlank).joinToString(" · "))
+                        ValueRow("Off-block", flight.off?.let { "${it.day().label()} ${it.clock()}" }.orEmpty())
+                        ValueRow("On-block", flight.on?.let { "${it.day().label()} ${it.clock()}" }.orEmpty())
+                        ValueRow("Block time", hours(flight.block) + " h")
+                        if (flight.pic.isNotBlank()) ValueRow("PIC", flight.pic)
+                        ButtonTile(if (selected == flight.id) "Selected" else "Select this flight",
+                            primary = selected == flight.id) { selected = flight.id }
+                    }
+                }
+                item {
+                    ButtonTile("Keep selected flight", enabled = selected != null) {
+                        selected?.let { state.resolveDuplicate(review, it) { comparison = null; selected = null } }
                     }
                 }
             }
