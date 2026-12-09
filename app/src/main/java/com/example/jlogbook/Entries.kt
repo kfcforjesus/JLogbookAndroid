@@ -380,8 +380,6 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
     var type by rememberSaveable { mutableStateOf(original?.type.orEmpty()) }
     var suggestedType by rememberSaveable { mutableStateOf<String?>(null) }
     val aircraftPickerOpen = rememberSaveable { mutableStateOf(false) }
-    var pickerAfterCallsign by rememberSaveable { mutableStateOf(false) }
-    var editingCallsign by remember { mutableStateOf(false) }
     var reg by rememberSaveable { mutableStateOf(original?.registration.orEmpty().ifBlank { if (simulator) "" else australianPrefix }) }
     var literal by rememberSaveable {
         mutableStateOf(original?.details?.optBoolean("literalRegistration") == true ||
@@ -478,41 +476,30 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
     val focusTargets = remember { mutableMapOf<String, FocusRequester>() }
     val order = FlightInputOrder(fields, optionalFields, focusTargets) { focus.clearFocus() }
     fun flightDate(): LocalDate? = runCatching { LocalDate.parse(date) }.getOrNull()
-    fun recordedType(): String? = flightDate()?.let { aircraftHistory?.type(number, it) }
     fun completedRegistration(marks: String) =
         if (literal) marks.any(Char::isLetterOrDigit) else australianMarks.matches(marks)
     fun registrationType(marks: String = reg): String? {
         if (!completedRegistration(marks)) return null
         return flightDate()?.let { aircraftHistory?.typeForRegistration(marks, it) }
     }
-    fun updateSuggestion() {
+    fun updateSuggestion(marks: String = reg) {
         if (manualFlight && (type.isBlank() || type == suggestedType)) {
-            suggestedType = registrationType() ?: recordedType()
+            suggestedType = registrationType(marks)
             type = suggestedType.orEmpty()
         }
     }
-    fun openAircraftPicker(afterCallsign: Boolean = false) {
+    fun openAircraftPicker() {
         if (aircraftPickerOpen.value) return
-        pickerAfterCallsign = afterCallsign
         aircraftPickerOpen.value = true
         focus.clearFocus()
     }
     fun submitRegistration(marks: String) {
         if (!completedRegistration(marks)) return
-        updateSuggestion()
-        if (registrationType(marks) == null) openAircraftPicker()
+        updateSuggestion(marks)
+        if (type.isBlank()) openAircraftPicker()
         else order.advance("Aircraft type")
     }
-    fun submitCallsign() {
-        updateSuggestion()
-        if (manualFlight && FlightAircraftHistory.key(number) != null && registrationType() == null && recordedType() == null) {
-            openAircraftPicker(afterCallsign = true)
-        } else order.advance(flightNumberLabel)
-    }
     LaunchedEffect(date, aircraftHistory) { updateSuggestion() }
-    LaunchedEffect(aircraftPickerOpen.value) {
-        if (!aircraftPickerOpen.value) pickerAfterCallsign = false
-    }
     fun registrationText(text: String): String {
         val marks = text.uppercase(Locale.ROOT)
         if (literal) return marks
@@ -609,21 +596,11 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
                 if (recent.isNotEmpty()) Pick("Recorded aircraft types", type, recent, expandedState = aircraftPickerOpen) {
                     suggestedType = null
                     type = it
-                    order.advance(if (pickerAfterCallsign) flightNumberLabel else "Aircraft type")
+                    order.advance("Aircraft type")
                 }
                 if (!simulator) {
                     if (!manualFlight) RegistrationInput(reg, literal, ::registrationText) { reg = it }
-                    Input(flightNumberLabel, number, {
-                        number = it.uppercase(Locale.ROOT)
-                        updateSuggestion()
-                    }, Modifier.fillMaxWidth().onFocusChanged { changed ->
-                        val leavingCallsign = editingCallsign && !changed.isFocused
-                        editingCallsign = changed.isFocused
-                        if (manualFlight && leavingCallsign && type.isBlank() &&
-                            FlightAircraftHistory.key(number) != null && recordedType() == null) {
-                            openAircraftPicker(afterCallsign = true)
-                        }
-                    }, submitted = if (manualFlight) ::submitCallsign else null)
+                    Input(flightNumberLabel, number, { number = it.uppercase(Locale.ROOT) })
                     Segments(listOf("Single-engine", "Multi-engine"), engine, { engine = it })
                 } else {
                     Input("Activity", activity, { activity = it })

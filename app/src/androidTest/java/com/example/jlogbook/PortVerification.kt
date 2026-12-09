@@ -163,17 +163,17 @@ class PortVerification {
         assertTrue(runCatching { reconcileWebRecords(resolved, opposite) }.isFailure)
     }
 
-    @Test fun callsignAircraftHistoryUsesLatestTypeOnTheFlightDate() {
-        val early = sample("JQ526H")
-        val later = early.copy(raw = early.raw.copy().put("aircraftType", "A321 NEO")
-            .put("loggedBlock", json("date" to LocalDate.of(2025, 9, 17).apple(), "minutes" to 100)))
-        val simulator = later.copy(simulator = true)
-        val history = FlightAircraftHistory(listOf(early, simulator, later))
-        assertEquals("A320 CEO", history.type(" jst0526 ", LocalDate.of(2025, 9, 16)))
-        assertEquals("A321 NEO", history.type("JQ526", LocalDate.of(2025, 9, 17)))
-        assertNull(history.type("JQ526", LocalDate.of(2025, 9, 12)))
-        assertNull(history.type("JQ999", LocalDate.of(2025, 9, 17)))
-        assertNull(history.type(" ", LocalDate.of(2025, 9, 17)))
+    @Test fun aircraftHistoryDoesNotMatchFlightNumbers() {
+        val flight = sample("JQ526H")
+        val unregistered = flight.copy(raw = flight.raw.copy().apply { remove("registration") })
+        val date = LocalDate.of(2025, 9, 16)
+        val history = FlightAircraftHistory(listOf(flight, unregistered))
+
+        assertEquals(flight.type, history.typeForRegistration("VH-ABC", date))
+        assertNull(history.typeForRegistration("JQ526H", date))
+        assertNull(history.typeForRegistration("JQ526", date))
+        assertNull(history.typeForRegistration("JST0526", date))
+        assertNull(history.typeForRegistration("", date))
     }
 
     @Test fun registrationAircraftHistoryFindsTheLatestRecordedType() {
