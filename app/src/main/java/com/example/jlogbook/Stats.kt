@@ -564,7 +564,9 @@ private fun breakdown(entries: List<Entry>, inPeriod: List<Entry>, section: Stri
             "Ports" -> item.segments.map { section to it.second }
             else -> (item.crew + item.pic + item.copilot).distinctBy(::crewKey).filter {
                 val key = crewKey(it)
-                key.isNotBlank() && crewIdentity(it) != ownKey && crewIdentity(it) != ownShort
+                val identity = crewIdentity(it)
+                key.isNotBlank() && key.trim(' ', '.', '(', ')', '[', ']') != "self" &&
+                    identity != ownKey && identity != ownShort
             }.map { name ->
                 val key = crewKey(name)
                 val override = overrides.text(key)
