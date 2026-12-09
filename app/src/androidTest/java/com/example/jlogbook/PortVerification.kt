@@ -104,6 +104,35 @@ class PortVerification {
         assertTrue(effectiveEntries(editBook(deleted, listOf(Entry(false, original)), true)).isEmpty())
     }
 
+    @Test fun restoringBackupKeepsPilotCorrectionsAndDeletedFlightsThroughSync() {
+        val flight = sample().raw
+        val removed = sample("JQ521").raw
+        val originals = emptyBook().put("flights", JSONArray(listOf(flight, removed)))
+        val rosterCopy = editBook(originals, listOf(Entry(false, flight.copy().put("registration", "VH-OLD"))),
+            updateExisting = true)
+        val manual = flight.copy().put("registration", "VH-XYZ")
+        manual.getJSONObject("loggedBlock").put("minutes", 110)
+        val saved = editBook(originals, listOf(Entry(false, manual)), updateExisting = true, userEdited = true)
+            .put("deletedFlightIDs", JSONArray(listOf(removed.text("id"))))
+        val backupFile = JSONObject(backup(saved).toString())
+        val cloudFile = CloudKey.fresh().let { key ->
+            key.open(key.seal(json("version" to 1, "logbook" to backupFile))).getJSONObject("logbook")
+        }
+
+        for (file in listOf(backupFile, cloudFile)) {
+            val restoredCopy = validatedBackup(file)
+            val restored = reconcile(snapshot(rosterCopy), snapshot(restoredCopy), protectManual = true)
+            assertTrue(restored.conflicts.isEmpty())
+            val synced = reconcileWebRecords(snapshot(restored.book), snapshot(rosterCopy))
+            assertTrue(synced.conflicts.isEmpty())
+            val displayed = effectiveEntries(synced.book).single()
+            assertEquals("VH-XYZ", displayed.registration)
+            assertEquals(110, displayed.block)
+            assertTrue(displayed.edited)
+            assertEquals(setOf(removed.text("id")), synced.book.deletedFlightIDs())
+        }
+    }
+
     @Test fun callsignAircraftHistoryUsesLatestTypeOnTheFlightDate() {
         val early = sample("JQ526H")
         val later = early.copy(raw = early.raw.copy().put("aircraftType", "A321 NEO")

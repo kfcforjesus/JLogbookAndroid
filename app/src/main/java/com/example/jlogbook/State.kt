@@ -240,10 +240,12 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     fun restoreBackup(document: JSONObject, cloudSnapshot: JSONObject? = null, onDone: () -> Unit = {}) = save("Restore backup") {
         val restored = validatedBackup(document)
         val local = book
-        val adopt = entries.isEmpty() && credential == null && !hasProfile && local.isNull("openingBalance") && local.isNull("roster")
+        val noSavedEntries = local.list("flights").isEmpty() && local.list("simulatorFlights").isEmpty() &&
+            local.deletedFlightIDs().isEmpty()
+        val adopt = noSavedEntries && credential == null && !hasProfile && local.isNull("openingBalance") && local.isNull("roster")
         val next = if (store.loadError != null || adopt) restored else {
             val incoming = restored.copy().put("identifier", local.text("identifier"))
-            val merged = reconcile(snapshot(local), snapshot(incoming))
+            val merged = reconcile(snapshot(local), snapshot(incoming), protectManual = true)
             require(merged.conflicts.isEmpty()) { "This backup contains a different version of an entry. Review the logbook before restoring." }
             val result = local.copy()
             recordKeys.forEach { result.put(it, merged.book.getJSONArray(it)) }
