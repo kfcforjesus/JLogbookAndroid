@@ -1,0 +1,655 @@
+package com.example.jlogbook
+
+import android.content.Context
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
+import org.jsoup.Jsoup
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.CookieManager
+import java.net.CookiePolicy
+import java.net.URI
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZoneOffset.UTC
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+internal enum class CwpRange(val label: String) { LATEST("Latest"), FROM("From month"), ALL("All available") }
+internal class CwpError(message: String) : Exception(message)
+internal class CwpRevisionRequired(val revision: CwpRevision) : Exception("A roster revision requires acknowledgment.")
+internal data class CwpRevision(val changes: List<RosterChange>?, val timeMode: String?)
+internal data class RosterChange(val old: RosterActivitySnapshot?, val new: RosterActivitySnapshot?) {
+    val entry get() = new ?: requireNotNull(old)
+    val label get() = when { old == null -> "Added"; new == null -> "Removed"; else -> "Changed" }
+    val fields get() = if (old == null || new == null) emptyList() else revisionColumns.filter { old.values[it] != new.values[it] }
+}
+internal data class RosterActivitySnapshot(val values: Map<String, String>) {
+    val code get() = values["Activity"].orEmpty()
+    val start get() = rosterDateTime(values["Start"].orEmpty())
+    val day get() = start?.toLocalDate()
+    val route get() = listOf(values["Dep"].orEmpty(), values["Arr"].orEmpty()).filter(String::isNotBlank).joinToString(" → ")
+}
+private val revisionColumns = listOf("Activity", "Checkin", "Start", "Dep", "Arr", "End", "Checkout", "AcType",
+    "AcVersion", "DD", "Cat", "Activity Note")
+private val rosterDateFormat = DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("ddMMMyy").toFormatter(Locale.US)
+private val rosterDateTimeFormat = DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("ddMMMyy HH:mm").toFormatter(Locale.US)
+internal fun rosterDateTime(value: String) = runCatching { java.time.LocalDateTime.parse(value, rosterDateTimeFormat) }.getOrNull()
+
+internal fun parseRevision(html: String): CwpRevision {
+    val before = mutableListOf<RosterActivitySnapshot>()
+    val after = mutableListOf<RosterActivitySnapshot>()
+    val sections = mutableSetOf<String>()
+    var section = ""
+    var headers = emptyMap<String, Int>()
+    var invalid = false
+    val document = Jsoup.parse(html)
+    for (row in document.select("tr")) {
+        if (row.selectFirst("table") != null) continue
+        val cells = row.children().filter { it.normalName() == "td" || it.normalName() == "th" }.map { it.text() }
+        val newSection = cells.firstOrNull { it.equals("Previous Roster", true) || it.equals("New Roster", true) }
+        if (newSection != null) {
+            section = newSection.lowercase(Locale.ROOT)
+            headers = emptyMap()
+            continue
+        }
+        if (section.isEmpty()) continue
+        if (cells.contains("Activity") && cells.contains("Start") && cells.contains("DD")) {
+            headers = revisionColumns.associateWith { cells.indexOf(it) }
+            if (headers.values.any { it == -1 }) invalid = true else sections += section
+            continue
+        }
+        if (headers.isEmpty()) continue
+        val code = cells.getOrNull(headers.getValue("Activity")).orEmpty()
+        if (code.isBlank() || cells.size <= 2) continue
+        val activity = RosterActivitySnapshot(headers.mapValues { (key, index) ->
+            val value = cells.getOrNull(index).orEmpty()
+            if (key == "Activity Note") value else value.uppercase(Locale.ROOT)
+        })
+        if (activity.start == null || cells.size <= headers.values.max()) { invalid = true; continue }
+        (if (section == "previous roster") before else after).add(activity)
+    }
+    val timeMode = Regex("Time mode:\\s*(?:</[^>]+>\\s*)?([^<\\r\\n]+)", RegexOption.IGNORE_CASE)
+        .find(html)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+    if (invalid || sections.size != 2 || before.isEmpty() && after.isEmpty()) return CwpRevision(null, timeMode)
+    return CwpRevision(compareRevisions(before, after), timeMode)
+}
+
+internal fun compareRevisions(before: List<RosterActivitySnapshot>, after: List<RosterActivitySnapshot>): List<RosterChange> {
+    val left = before.indices.toMutableSet()
+    val right = after.indices.toMutableSet()
+    val changes = mutableListOf<RosterChange>()
+    before.indices.forEach { i ->
+        right.firstOrNull { before[i] == after[it] }?.let { j -> left.remove(i); right.remove(j) }
+    }
+    fun pair(i: Int, j: Int) {
+        left.remove(i)
+        right.remove(j)
+        changes += RosterChange(before[i], after[j])
+    }
+    fun interval(a: RosterActivitySnapshot, b: RosterActivitySnapshot) =
+        abs(java.time.Duration.between(a.start ?: java.time.LocalDateTime.MIN, b.start ?: java.time.LocalDateTime.MIN).seconds)
+    left.flatMap { i ->
+        right.mapNotNull { j ->
+            val a = before[i]
+            val b = after[j]
+            if (a.code == b.code && a.day == b.day)
+                Triple(i, j, interval(a, b) + if (a.route == b.route) 0 else 86400)
+            else null
+        }
+    }.sortedBy { it.third }.forEach { (i, j) -> if (i in left && j in right) pair(i, j) }
+    fun related(a: RosterActivitySnapshot, b: RosterActivitySnapshot) = a.route == b.route &&
+        (a.code == b.code && interval(a, b) <= 12 * 3600 || a.code.any(Char::isDigit) && b.code.any(Char::isDigit) && a.start == b.start)
+    left.toList().forEach { i ->
+        val j = right.filter { related(before[i], after[it]) }.singleOrNull()
+        if (j != null && left.count { related(before[it], after[j]) } == 1) pair(i, j)
+    }
+    changes += left.map { RosterChange(before[it], null) }
+    changes += right.map { RosterChange(null, after[it]) }
+    return changes.sortedWith(compareBy<RosterChange> { it.entry.start }.thenBy { it.entry.code })
+}
+
+private val htmlOptions = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+private fun plain(html: String) = Jsoup.parse(html).text()
+
+private fun attributes(tag: String): Map<String, String> = Regex("""([\w:$-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+    .findAll(tag).associate { hit -> hit.groupValues[1].lowercase() to plain(hit.groupValues.drop(2).firstOrNull(String::isNotEmpty).orEmpty()) }
+
+internal class CwpService(private val context: Context, private val transport: Transport = Transport()) {
+    private val login = "/CWP_WA/CWPLogin.aspx"
+    private val reports = "/CWP_WA/CWP_Reports.aspx"
+    private val revisionPath = "/CWP_WA/CWP_Revision.aspx"
+    private val roster = "/CWP_WA/CWP_RosterTW.aspx"
+    private val perma = "/CWP_WA/CWP_Perma.aspx"
+    private val pdf = "/CWP_WA/CWP_WindowRosterPDF.aspx"
+    private val daylight = FlightLight(context)
+    private val zones by lazy { JSONObject(context.assets.open("airport-zones.json").bufferedReader().use { it.readText() }) }
+    private val simCodes by lazy { JSONObject(context.assets.open("simulator-codes.json").bufferedReader().use { it.readText() }) }
+
+    private inner class Session {
+        private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
+
+        fun read(url: String, fields: Map<String, String>? = null, limit: Int = 2_000_000, prefix: Boolean = false): Pair<URI, Reply> {
+            var next = URI(url)
+            var post = fields
+            repeat(5) {
+                require(permits(next, post != null)) { "CWP tried to open an unexpected address." }
+                val headers = cookies.get(next, emptyMap()).mapValues { it.value.joinToString("; ") }.toMutableMap()
+                headers["User-Agent"] = "Mozilla/5.0"
+                val bytes = post?.entries?.joinToString("&") { urlEncode(it.key) + "=" + urlEncode(it.value) }?.toByteArray()
+                if (bytes != null) headers["Content-Type"] = "application/x-www-form-urlencoded"
+                val response = transport.call(next.toString(), if (bytes == null) "GET" else "POST", headers, bytes, limit,
+                    if (limit > 10_000_000 || prefix) 120_000 else 45_000, prefix)
+                if (response.cookies.isNotEmpty()) cookies.put(next, mapOf("Set-Cookie" to response.cookies))
+                if (response.status in listOf(301, 302, 303) && response.location != null) {
+                    next = next.resolve(response.location)
+                    post = null
+                } else return next to response
+            }
+            throw CwpError("CWP redirected repeatedly. Open the portal and try again.")
+        }
+
+        fun report(url: String, limit: Int = 2_000_000, prefix: Boolean = false, expectsPdf: Boolean = false): Reply {
+            val first = checked(read(url, limit = limit, prefix = prefix))
+            if (first.status == 408 || first.status >= 500 || expectsPdf && first.status == 200 && !isPdf(first.bytes)) {
+                Thread.sleep(600)
+                return checked(read(url, limit = limit, prefix = prefix))
+            }
+            return first
+        }
+
+        fun checked(pair: Pair<URI, Reply>): Reply {
+            val (url, response) = pair
+            if (isPdf(response.bytes)) return response
+            val html = response.bytes.toString(Charsets.UTF_8)
+            val path = url.path.lowercase()
+            val body = plain(html).lowercase()
+            if (path == revisionPath.lowercase() || listOf("revision", "previous roster", "new roster").all { it in body }) {
+                val preview = parseRevision(html)
+                val displayed = if (preview.changes == null && path != revisionPath.lowercase()) runCatching {
+                    parseRevision(read(cwpOrigin + revisionPath).second.bytes.toString(Charsets.UTF_8))
+                }.getOrDefault(preview) else preview
+                throw CwpRevisionRequired(displayed)
+            }
+            if (response.status == 401 || html.contains("_login:ctrlPassword", true) ||
+                "login failed" in body || "invalid credentials" in body) {
+                throw CwpError("CWP rejected the login or the session ended. Check your staff number and password.")
+            }
+            if (response.status == 429) throw CwpError("CWP is limiting requests. Wait a moment and try again.")
+            return response
+        }
+    }
+
+    private fun permits(url: URI, posting: Boolean): Boolean {
+        if (url.scheme != "https" || !url.host.equals("roc.jetstar.com", true) || url.port !in listOf(-1, 443) ||
+            url.userInfo != null || url.fragment != null) return false
+        val path = url.path.lowercase()
+        if (posting && path != login.lowercase()) return false
+        if (path == login.lowercase()) return url.query == null || url.query.equals("ReturnUrl=$reports", true)
+        if (path in listOf(reports, revisionPath, roster, "/CWP_WA/Default.aspx", "/CWP_WA/CWP_Default.aspx", "/CWP_WA/CWP_MyInfo.aspx",
+                "/CWP_WA/CWP_LogOut.aspx").map { it.lowercase() }) return url.query == null
+        if (path == perma.lowercase()) return url.query?.matches(Regex("perm=per&rosterperiod=[0-9]{8}-[0-9]{8}")) == true
+        if (path != pdf.lowercase()) return false
+        val values = url.query.orEmpty().split('&').map { it.split('=', limit = 2) }
+        if (values.any { it.size != 2 } || values.map { it[0] }.toSet().size != values.size) return false
+        val parameters = values.associate { it[0] to it[1] }
+        if (parameters["rosttype"] != "detailed" || parameters["ts"]?.matches(Regex("tsRM[0-9]{17}")) != true) return false
+        return when (parameters["apage"]) {
+            "perma" -> parameters.size == 6 && parameters["rosterTypeMode"] == "perm" && parameters["getdate"] == "query" &&
+                parameters["RosterDate"]?.matches(Regex("[0-9]{8}-[0-9]{8}")) == true
+            "roster" -> parameters.size == 4 && parameters["sysemp"]?.matches(Regex("[A-Za-z0-9_-]{1,32}")) == true
+            else -> false
+        }
+    }
+
+    fun download(user: String, password: String, range: CwpRange, from: LocalDate?, individually: Boolean,
+                 profile: JSONObject, recorded: List<Entry>, progress: (RosterSyncProgress) -> Unit = {}): ImportReview {
+        val session = Session()
+        val loginURL = cwpOrigin + login + "?ReturnUrl=" + urlEncode(reports)
+        val response = session.read(loginURL).second
+        if (response.status != 200) throw CwpError("CWP couldn’t load its sign-in page (HTTP ${response.status}).")
+        val html = response.bytes.toString(Charsets.UTF_8)
+        val form = Regex("<form\\b[^>]*>(.*?)</form>", htmlOptions).findAll(html).map { it.groupValues[1] }
+            .firstOrNull { it.contains("_login:ctrlPassword") } ?: throw CwpError("CWP’s sign-in form is unavailable.")
+        val formFields = Regex("<input\\b[^>]*>", htmlOptions).findAll(form).map { attributes(it.value) }.toList()
+        val required = setOf("__VIEWSTATE", "_login:ctrlUserName", "_login:ctrlPassword", "_login:btnLogin")
+        require(required.all { key -> formFields.any { it["name"] == key } }) { "CWP’s sign-in form has changed." }
+        val fields = formFields.filter { it["type"].equals("hidden", true) || it["name"] == "_login:btnLogin" }
+            .mapNotNull { input -> input["name"]?.let { it to input["value"].orEmpty() } }.toMap() +
+            mapOf("_login:ctrlUserName" to user, "_login:ctrlPassword" to password)
+        session.checked(session.read(loginURL, fields))
+        val list = session.report(cwpOrigin + reports)
+        if (list.status != 200) throw CwpError("CWP couldn’t open Reports (HTTP ${list.status}).")
+        val reportsHtml = list.bytes.toString(Charsets.UTF_8)
+        val selectors = Regex("<select\\b([^>]*)>(.*?)</select>", htmlOptions).findAll(reportsHtml).filter {
+            val attrs = attributes(it.groupValues[1])
+            listOf(attrs["name"], attrs["id"]).any { name -> name?.lowercase()?.endsWith("dropperma") == true }
+        }.toList()
+        if (selectors.isEmpty()) throw CwpError("CWP didn’t show any roster report options.")
+        val date = DateTimeFormatter.BASIC_ISO_DATE
+        val periods = selectors.flatMap { selector ->
+            Regex("<option\\b([^>]*)>(.*?)</option>", htmlOptions).findAll(selector.groupValues[2]).mapNotNull { item ->
+                val value = attributes(item.groupValues[1])["value"] ?: return@mapNotNull null
+                val parts = value.split('-')
+                if (parts.size != 2 || !value.matches(Regex("[0-9]{8}-[0-9]{8}"))) return@mapNotNull null
+                runCatching { LocalDate.parse(parts[0], date) to LocalDate.parse(parts[1], date) }.getOrNull()
+                    ?.takeIf { it.first <= it.second }
+            }.toList()
+        }.distinct().sortedBy { it.second }
+        if (periods.isEmpty()) {
+            val current = session.report(cwpOrigin + roster)
+            val employee = Regex("<input\\b[^>]*>", htmlOptions).findAll(current.bytes.toString(Charsets.UTF_8))
+                .map { attributes(it.value) }.firstOrNull { it["name"].equals("thissysemp", true) }?.get("value")
+                ?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,32}")) } ?: throw CwpError("CWP didn’t offer a current roster.")
+            progress(RosterSyncProgress.downloading())
+            val responsePdf = session.report(cwpOrigin + pdf + "?apage=roster&rosttype=detailed&sysemp=$employee&ts=" + stamp(),
+                limit = 10_000_000, expectsPdf = true)
+            progress(RosterSyncProgress.Importing)
+            return readPdf(responsePdf.bytes, profile, recorded)
+        }
+        val eligible = when (range) {
+            CwpRange.LATEST -> periods.takeLast(1)
+            CwpRange.ALL -> periods
+            CwpRange.FROM -> periods.filter { from == null || it.second >= from }
+        }
+        if (eligible.isEmpty()) throw CwpError("There are no published roster periods from the selected month.")
+        val result = mutableListOf<ImportReview>()
+        val batches = if (individually || eligible.size == 1) eligible else listOf(eligible.minOf { it.first } to eligible.maxOf { it.second })
+        for ((index, batch) in batches.withIndex()) {
+            val (first, last) = batch
+            val start = if (range == CwpRange.FROM && from != null) maxOf(first, from) else first
+            val period = start.format(date) + "-" + last.format(date)
+            val combined = batches.size == 1 && eligible.size > 1
+            progress(if (combined) RosterSyncProgress.combined(eligible.size)
+                else RosterSyncProgress.downloading(index + 1, batches.size))
+            val selection = session.report("$cwpOrigin$perma?perm=per&rosterperiod=$period", prefix = combined)
+            if (selection.status !in 200..299) throw CwpError("CWP couldn’t select roster period $period (HTTP ${selection.status}).")
+            val report = session.report("$cwpOrigin$pdf?apage=perma&rosterTypeMode=perm&RosterDate=$period&getdate=query&rosttype=detailed&ts=" + stamp(),
+                limit = if (combined) 64_000_000 else 10_000_000, expectsPdf = true)
+            if (!isPdf(report.bytes)) throw CwpError(if (combined) "The combined report was unavailable. Try downloading individual periods." else "CWP couldn’t supply the roster PDF.")
+            progress(RosterSyncProgress.Importing)
+            val review = readPdf(report.bytes, profile, recorded)
+            if (combined && eligible.any { (a, b) -> review.days.none { it.number("date")?.instant()?.day()?.let { day -> day in a..b } == true } }) {
+                throw CwpError("The combined report omitted roster periods. Try downloading individual periods.")
+            }
+            result += review.copy(entries = review.entries.filter { it.date?.let { day -> day in start.minusDays(1)..last.plusDays(1) } == true },
+                days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day in start..last } == true })
+        }
+        return ImportReview(result.flatMap { it.entries }.distinctBy { it.key }, result.flatMap { it.warnings },
+            result.sumOf { it.duplicates }, result.flatMap { it.days }.distinctBy { it.number("date") }, roster = true)
+    }
+
+    private fun stamp() = "tsRM" + java.time.ZonedDateTime.now(ZoneId.of("Australia/Melbourne"))
+        .format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss")) + (100..999).random()
+    private fun isPdf(bytes: ByteArray) = bytes.size > 4 && bytes[0] == 37.toByte() && bytes[1] == 80.toByte() &&
+        bytes[2] == 68.toByte() && bytes[3] == 70.toByte()
+
+    fun readPdf(bytes: ByteArray, profile: JSONObject, recorded: List<Entry>): ImportReview {
+        require(isPdf(bytes)) { "Choose a detailed CWP roster PDF." }
+        val pages = extractPages(bytes)
+        val rowsByDay = linkedMapOf<LocalDate, MutableList<PrintedActivity>>()
+        val bases = linkedMapOf<LocalDate, String>()
+        val documentLines = pages.flatMap { it.lines.map(PrintedLine::text) }
+        val crew = parseCrew(documentLines)
+        val now = Instant.now()
+        val fullDate = Regex("\\b[0-3][0-9][A-Z]{3}[0-9]{2}\\b")
+        val dayMarker = Regex("\\b[0-3][0-9](MON|TUE|WED|THU|FRI|SAT|SUN)\\b")
+        val basePattern = Regex("\\b(?:BASE|HOME BASE)\\s*[: ]\\s*([A-Z0-9]{3})\\b")
+        var printedDay: LocalDate? = null
+        var base = ""
+        pages.forEach { page ->
+            val text = page.lines.take(14).joinToString(" ") { it.text }.uppercase(Locale.ROOT)
+            val headerDate = fullDate.findAll(text).mapNotNull { runCatching { LocalDate.parse(it.value, rosterDateFormat) }.getOrNull() }.firstOrNull()
+            if (printedDay == null && headerDate != null) printedDay = headerDate
+            if (headerDate != null && printedDay?.isBefore(headerDate) == true) printedDay = headerDate
+            val baseCode = basePattern.find(text)?.groupValues?.get(1) ?: page.lines.take(8).asSequence()
+                .flatMap { it.spans.asSequence() }.firstOrNull { it.x in 38f..58f && zone(it.text.trim()) != null }?.text?.trim()
+            if (baseCode != null) base = if (baseCode in listOf("SQ1", "SQ2", "SEQ")) "BNE" else baseCode
+            var inCrew = false
+            for (line in page.lines) {
+                val content = line.text.uppercase(Locale.ROOT)
+                if (content.contains("CREW ONBOARD") || content.startsWith("HOTELS")) inCrew = true
+                if (inCrew) continue
+                val marker = dayMarker.find(content)?.value
+                if (marker != null && printedDay != null) {
+                    val expected = DateTimeFormatter.ofPattern("ddEEE", Locale.UK)
+                    val anchor = requireNotNull(printedDay)
+                    val next = (-3L..45L).map(anchor::plusDays).filter { it.format(expected).equals(marker, true) }
+                        .minByOrNull { abs(java.time.temporal.ChronoUnit.DAYS.between(anchor, it)) }
+                    if (next != null) printedDay = next
+                }
+                val day = printedDay ?: continue
+                val activity = parseLine(line, day, base) ?: continue
+                rowsByDay.getOrPut(day) { mutableListOf() }.add(activity)
+                if (base.isNotBlank()) bases[day] = base
+            }
+        }
+        if (rowsByDay.isEmpty()) throw CwpError("The PDF doesn’t contain a readable detailed CWP roster grid.")
+        val hotels = parseHotels(documentLines, rowsByDay.keys.min(), rowsByDay.keys.max())
+        val known = recorded.associateBy { it.id }
+        val imported = mutableListOf<Entry>()
+        val days = mutableListOf<JSONObject>()
+        var duplicates = 0
+        var omitted = 0
+        for ((day, rowList) in rowsByDay) {
+            val activityCounts = mutableMapOf<String, Int>()
+            val allActivities = JSONArray()
+            val combined = combineRows(rowList)
+            for (row in combined) {
+                val start = wall(row.day, row.origin, row.departure, row.base)
+                val end = arrival(row.day, row.destination, row.arrival, row.base, start)
+                val checkIn = wall(row.day, row.origin, row.checkIn, row.base)?.let {
+                    if (start != null && it > start) it.minusSeconds(86_400) else it
+                }
+                val checkOut = arrival(row.day, row.destination, row.checkOut, row.base, end ?: start)
+                val archive = json("code" to row.code, "designator" to row.designator, "origin" to row.origin,
+                    "destination" to row.destination, "printedCheckIn" to row.checkIn, "printedCheckOut" to row.checkOut,
+                    "printedDeparture" to row.departure, "printedArrival" to row.arrival)
+                listOf("departure" to start, "arrival" to end, "checkIn" to checkIn, "checkOut" to checkOut).forEach { (key, value) ->
+                    value?.let { archive.put(key, it.apple()) }
+                }
+                if (row.aircraft.isNotBlank()) archive.put("aircraftType", aircraftName(row.aircraft))
+                val flags = row.designator.split(Regex("[^A-Z]+")).toSet()
+                val completed = (end ?: checkOut)?.let { it <= now } ?: (day < now.atZone(zone(row.base) ?: ZoneId.of("Australia/Melbourne")).toLocalDate())
+                if (simCodes.has(row.code) && completed) {
+                    val index = activityCounts.merge(row.code, 1, Int::plus)!! - 1
+                    val id = "roster-simulator/${day.toEpochDay()}/${row.code}/$index"
+                    if (id in known) duplicates++ else {
+                        val type = row.aircraft.takeIf(String::isNotBlank)?.let(::aircraftName) ?: fleetType(profile, day)
+                        val title = simCodes.text(row.code)
+                        val location = listOf(row.origin, row.destination).filter { zone(it) != null }.distinct().singleOrNull()
+                        val credits = JSONArray()
+                        if (flags.any { it in listOf("T", "TR", "TRN", "TRAINEE") }) credits.put("dual").put(json("minutes" to 240))
+                        val time = json("capacities" to credits)
+                        if (flags.any { it in listOf("I", "SI", "AI") }) time.put("instructorMinutes", 240)
+                        imported += Entry(true, json("id" to id, "start" to day.apple(), "dateOnly" to true, "loggedMinutes" to 240,
+                            "aircraftType" to type, "activity" to title, "location" to location, "pilotTimes" to time, "rosterDutyCode" to row.code))
+                    }
+                } else if (row.code.matches(Regex("JQ[0-9]{1,4}[A-Z]?")) && flags.none { it in listOf("P", "D", "U") }) {
+                    val key = "${day.toEpochDay()}|${row.code}|${row.origin}|${row.destination}"
+                    val id = "$key|${activityCounts.merge(key, 1, Int::plus)!! - 1}"
+                    val listing = crew[day.format(rosterDateFormat).uppercase(Locale.ROOT) + "/" + row.code]?.distinct()?.singleOrNull()
+                    val other = otherPilot(profile.text("fullName"), listing?.first.orEmpty())
+                    val instructor = listing?.second?.any { crewKey(it) == crewKey(other.orEmpty()) } == true
+                    val type = aircraftName(row.aircraft)
+                    val air = json("id" to id, "date" to day.apple(), "aircraftType" to type, "rosterPilotIsInstructor" to ("I" in flags))
+                    listing?.let { air.put("operatingCrew", JSONArray(it.first)).put("rosterInstructors", JSONArray(it.second)).put("crewInPrintedOrder", true) }
+                    archive.put("flight", air)
+                    if (completed && start != null && end != null) {
+                        val block = durationMinutes(start, end)
+                        val capacity = companyCapacity(profile, type, day, instructor)
+                        val night = daylight.nightMinutes(listOf(row.origin to row.destination), start, end)
+                        val times = JSONArray()
+                        if (capacity != null) times.put(capacity).put(json("minutes" to block, "nightMinutes" to night,
+                            "crossCountryMinutes" to block.takeIf { row.origin != row.destination }))
+                        val detail = json("segments" to JSONArray(listOf(json("id" to uuid(), "origin" to row.origin, "destination" to row.destination))),
+                            "engineClass" to "multi", "approachProcedures" to JSONArray(),
+                            "blockLight" to night?.let { json("nightMinutes" to it, "isEstimated" to true) },
+                            "conditions" to night?.let { FlightLight.condition(it, block) },
+                            "pilotTimes" to json("capacities" to times).apply { if ("I" in flags) put("instructorMinutes", block) },
+                            "picName" to if (capacity == "pic") profile.text("fullName") else other,
+                            "copilotName" to other, "rosterPilotIsInstructor" to ("I" in flags),
+                            "automaticCWPCapacity" to capacity, "instrumentMinutes" to minOf(30, block).takeIf { capacity != null })
+                        listing?.let { detail.put("operatingCrew", JSONArray(it.first)).put("rosterInstructors", JSONArray(it.second)) }
+                        imported += Entry(false, json("id" to id, "number" to row.code, "origin" to row.origin, "destination" to row.destination,
+                            "offBlock" to start.apple(), "onBlock" to end.apple(), "registration" to "", "aircraftType" to type,
+                            "recordedAt" to now.apple(), "reviewPending" to true, "details" to detail))
+                    } else if (completed) omitted++
+                }
+                allActivities.put(archive)
+            }
+            days += json("date" to day.apple(), "base" to (bases[day] ?: ""), "activities" to allActivities,
+                "hotels" to JSONArray(hotels[day].orEmpty()), "importedAt" to now.apple())
+        }
+        val warnings = if (omitted > 0) listOf("$omitted completed sectors couldn’t be read from the PDF.") else emptyList()
+        return ImportReview(imported, warnings, duplicates, days, roster = true)
+    }
+
+    private fun zone(airport: String) = zones.text(airport).takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() }
+
+    private fun wall(day: LocalDate, port: String, printed: String, base: String): Instant? {
+        val value = printed.trim().uppercase(Locale.ROOT)
+        val match = Regex("^([0-2][0-9]):?([0-5][0-9])(?:\\s*([+-][0-9]))?[A-Z]?$").matchEntire(value) ?: return null
+        val (hour, minute, offset) = match.destructured
+        val parsed = runCatching {
+            if (hour == "24" && minute == "00") day.plusDays(1).atStartOfDay()
+            else day.atTime(LocalTime.of(hour.toInt(), minute.toInt()))
+        }.getOrNull() ?: return null
+        return parsed.plusDays(offset.toLongOrNull() ?: 0).atZone(zone(port) ?: zone(base) ?: return null).toInstant()
+    }
+
+    private fun arrival(day: LocalDate, port: String, printed: String, base: String, after: Instant?): Instant? {
+        val instant = wall(day, port, printed, base) ?: return null
+        if (after == null) return instant
+        return (-1L..2L).map { instant.plusSeconds(it * 86400) }
+            .filter { it > after && it.epochSecond - after.epochSecond <= 86400 }.minOrNull()
+    }
+
+    private fun extractPages(data: ByteArray): List<PrintedPage> {
+        PDFBoxResourceLoader.init(context)
+        val pages = mutableListOf<PrintedPage>()
+        val scratch = File.createTempFile("cwp-", ".pdf", context.cacheDir)
+        try {
+            scratch.writeBytes(data)
+            PDDocument.load(scratch, com.tom_roush.pdfbox.io.MemoryUsageSetting.setupMixed(8_000_000)).use { document ->
+                require(document.numberOfPages <= 1500) { "The roster PDF has too many pages." }
+                val reader = object : PDFTextStripper() {
+                    private val glyphs = mutableListOf<PrintedSpan>()
+
+                    override fun startPage(page: PDPage) { glyphs.clear() }
+
+                    override fun writeString(text: String, positions: MutableList<TextPosition>) {
+                        positions.forEach { position ->
+                            val value = position.unicode.orEmpty()
+                            if (value.isNotBlank()) glyphs += PrintedSpan(position.xDirAdj, position.yDirAdj, value, position.widthDirAdj)
+                        }
+                    }
+
+                    override fun endPage(page: PDPage) {
+                        val lines = mutableListOf<MutableList<PrintedSpan>>()
+                        glyphs.sortedBy { it.y }.forEach { span ->
+                            if (lines.lastOrNull()?.firstOrNull()?.let { abs(it.y - span.y) <= 3.25 } == true) lines.last().add(span)
+                            else lines += mutableListOf(span)
+                        }
+                        val words = lines.map { line ->
+                            val merged = mutableListOf<PrintedSpan>()
+                            line.sortedBy(PrintedSpan::x).forEach { glyph ->
+                                val word = merged.lastOrNull()
+                                val gap = word?.let { glyph.x - it.x - it.width } ?: Float.MAX_VALUE
+                                if (word != null && gap in -0.7f..1.7f) {
+                                    merged[merged.lastIndex] = word.copy(text = word.text + glyph.text, width = glyph.x + glyph.width - word.x)
+                                } else merged += glyph
+                            }
+                            PrintedLine(merged)
+                        }
+                        pages += PrintedPage(words)
+                    }
+                }
+                reader.sortByPosition = true
+                reader.writeText(document, object : java.io.Writer() {
+                    override fun write(buffer: CharArray, offset: Int, length: Int) {}
+                    override fun flush() {}
+                    override fun close() {}
+                })
+            }
+        } finally { scratch.delete() }
+        return pages
+    }
+}
+
+private data class PrintedPage(val lines: List<PrintedLine>)
+private data class PrintedSpan(val x: Float, val y: Float, val text: String, val width: Float)
+private data class PrintedLine(val spans: List<PrintedSpan>) {
+    val text get() = spans.joinToString(" ") { it.text }
+    fun cell(from: Int, to: Int) = spans.filter { it.x >= from && it.x < to }.joinToString(" ") { it.text }.uppercase(Locale.ROOT)
+}
+private data class PrintedActivity(val day: LocalDate, val base: String, val code: String, val designator: String,
+    val checkIn: String, val origin: String, val departure: String, val destination: String, val arrival: String,
+    val checkOut: String, val aircraft: String)
+
+private fun parseLine(line: PrintedLine, day: LocalDate, base: String): PrintedActivity? {
+    val token = line.cell(101, 150).replace(" ", "")
+    val ports = Regex("\\b[A-Z]{3}\\b").findAll(line.text.uppercase(Locale.ROOT)).map { it.value }.toList()
+    val code = token.takeIf { it.matches(Regex("(?:[A-Z]{2}[0-9]{1,4}[A-Z]?|[A-Z][A-Z0-9/-]{1,11}|-{2,})")) &&
+        it !in listOf("ACTIVITY", "CREW", "ROSTER", "CHECK", "FLIGHT", "ARRIVAL") }
+        ?: Regex("\\bJQ\\s*[0-9]{1,4}[A-Z]?\\b").find(line.text.uppercase(Locale.ROOT))?.value?.replace(" ", "")
+        ?: return null
+    val origin = line.cell(176, 208).takeIf { it.matches(Regex("[A-Z]{3}")) } ?: ports.firstOrNull().orEmpty()
+    val destination = line.cell(244, 278).takeIf { it.matches(Regex("[A-Z]{3}")) } ?: ports.getOrNull(1).orEmpty()
+    return PrintedActivity(day, base, code, line.cell(70, 99), line.cell(151, 175), origin, line.cell(208, 243),
+        destination, line.cell(278, 307), line.cell(307, 335), line.cell(335, 372))
+}
+
+private fun combineRows(rows: List<PrintedActivity>): List<PrintedActivity> {
+    val result = mutableListOf<PrintedActivity>()
+    for (row in rows.distinct()) {
+        val previous = result.lastOrNull()
+        if (previous != null && previous.code.startsWith("JQ") && previous.code == row.code &&
+            previous.origin.isNotBlank() && previous.destination.isBlank() && row.destination.isNotBlank() &&
+            (row.origin.isBlank() || row.origin == previous.origin)) {
+            result[result.lastIndex] = previous.copy(destination = row.destination, arrival = row.arrival,
+                checkOut = row.checkOut.ifBlank { previous.checkOut }, aircraft = previous.aircraft.ifBlank { row.aircraft })
+        } else result += row
+    }
+    return result
+}
+
+private fun parseCrew(lines: List<String>): Map<String, List<Pair<List<String>, List<String>>>> {
+    val rows = mutableMapOf<String, MutableList<Pair<List<String>, List<String>>>>()
+    val start = Regex("^([0-9]{2}[A-Z]{3}[0-9]{2})\\s+(JQ\\s*[0-9]{1,4}[A-Z]?)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    val initials = Regex("\\b\\p{L}\\.\\s*")
+    var active = false
+    var key: String? = null
+    var content = ""
+    fun finish() {
+        val id = key ?: return
+        val matches = initials.findAll(content).toList()
+        val members = matches.mapIndexedNotNull { index, initial ->
+            val member = content.substring(initial.range.first, matches.getOrNull(index + 1)?.range?.first ?: content.length)
+            val codes = Regex("\\(([^)]*)\\)").findAll(member).flatMap { it.groupValues[1].split(',').map { flag -> flag.trim().uppercase() } }.toSet()
+            if ("MF" !in codes && ("P" in codes || "U" in codes)) return@mapIndexedNotNull null
+            val surname = member.substringAfter('.').substringBefore('(').trim(' ', ',', ';', '/')
+            if (surname.none(Char::isLetter)) return@mapIndexedNotNull null
+            initial.value.trim() + " " + surname to ("I" in codes)
+        }
+        if (members.isNotEmpty()) rows.getOrPut(id) { mutableListOf() }.add(members.map { it.first } to members.filter { it.second }.map { it.first })
+        key = null
+    }
+    for (raw in lines) {
+        val line = raw.trim()
+        if (line.startsWith("crew onboard", true)) { active = true; continue }
+        if (line.startsWith("hotels", true)) { finish(); active = false }
+        if (!active) continue
+        val match = start.matchEntire(line)
+        if (match != null) {
+            finish()
+            key = match.groupValues[1].uppercase() + "/" + match.groupValues[2].replace(" ", "").uppercase()
+            content = match.groupValues[3]
+        } else if (initials.find(line)?.range?.first == 0 && key != null) content += " " + line
+    }
+    finish()
+    return rows
+}
+
+private fun parseHotels(lines: List<String>, start: LocalDate, end: LocalDate): Map<LocalDate, List<JSONObject>> {
+    val bookings = Regex("""^([0-9]{2}[A-Z]{3}[0-9]{2})\s*[-–]\s*([0-9]{2}[A-Z]{3}[0-9]{2})\s+([A-Z0-9]{3})\s*[-–]\s*(.+?)\s+\3(?:\s|$)""", RegexOption.IGNORE_CASE)
+    val nights = mutableMapOf<LocalDate, MutableList<JSONObject>>()
+    var reading = false
+    lines.forEach { raw ->
+        val line = raw.trim()
+        if (line.startsWith("Hotels", true)) { reading = true; return@forEach }
+        if (line.startsWith("Crew onboard", true) || line.startsWith("Pickup", true)) reading = false
+        if (!reading) return@forEach
+        val match = bookings.find(line) ?: return@forEach
+        val (inDate, outDate, port, name) = match.destructured
+        val checkIn = runCatching { LocalDate.parse(inDate, rosterDateFormat) }.getOrNull() ?: return@forEach
+        val checkOut = runCatching { LocalDate.parse(outDate, rosterDateFormat) }.getOrNull() ?: return@forEach
+        if (checkOut <= checkIn || checkOut > checkIn.plusDays(366)) return@forEach
+        val hotel = json("port" to port.uppercase(), "hotel" to name.trim(), "checkOutDay" to checkOut.apple())
+        var day = maxOf(start, checkIn)
+        while (day < checkOut && day <= end) {
+            val list = nights.getOrPut(day) { mutableListOf() }
+            if (list.none { it.same(hotel) }) list.add(hotel)
+            day = day.plusDays(1)
+        }
+    }
+    return nights
+}
+
+internal fun otherPilot(self: String, crew: List<String>): String? {
+    val words = self.trim().split(Regex("\\s+"))
+    val keys = setOf(crewIdentity(self), crewIdentity((words.firstOrNull()?.take(1) ?: "") + (words.lastOrNull() ?: "")))
+    val flightDeck = crew.filter(String::isNotBlank).take(2)
+    return if (flightDeck.any { crewIdentity(it) in keys }) flightDeck.firstOrNull { crewIdentity(it) !in keys } else flightDeck.firstOrNull()
+}
+
+internal fun companyCapacity(profile: JSONObject, type: String, date: LocalDate, otherInstructor: Boolean): String? {
+    val history = profile.objectValue("companyHistory")
+    if (!history.optBoolean("confirmedComplete") || history.number("joinedOn")?.instant()?.day()?.let { it > date } != false) return null
+    val fleet = when {
+        type.startsWith("A320") || type.startsWith("A321") -> "Airbus"
+        type.contains("330") -> "Airbus A330"
+        type.contains("717") -> "Boeing 717"
+        type.contains("787") -> "Boeing"
+        type.contains("1900") -> "Beechcraft 1900"
+        else -> return null
+    }
+    val training = history.list("training").filter { it.text("fleet") == fleet }
+    val event = training.filter { it.number("startedOn")?.instant()?.day()?.let { stamp -> stamp <= date } == true }
+        .maxByOrNull { it.number("startedOn") ?: 0.0 }
+    if (event == null) return if (history.text("joinedFleet") == fleet && training.isNotEmpty()) "copilot" else null
+    return if (event.text("role") == "Captain" && !otherInstructor) "pic" else "copilot"
+}
+
+internal fun fleetType(profile: JSONObject, day: LocalDate): String {
+    val history = profile.objectValue("companyHistory")
+    if (!history.optBoolean("confirmedComplete") || history.number("joinedOn")?.instant()?.day()?.let { day >= it } != true) return ""
+    val training = history.list("training").filter { it.number("startedOn")?.instant()?.day()?.let { date -> date <= day } == true }
+    val latest = training.mapNotNull { it.number("startedOn") }.maxOrNull()
+    val fleet = if (latest == null) history.text("joinedFleet") else training.filter { it.number("startedOn") == latest }
+        .map { it.text("fleet") }.distinct().singleOrNull().orEmpty()
+    return when (fleet) {
+        "Airbus" -> "A320"
+        "Airbus A330" -> "A330"
+        "Boeing" -> "B787"
+        "Boeing 717" -> "B717"
+        "Beechcraft 1900" -> "B1900"
+        else -> ""
+    }
+}
+
+internal fun inferRegistrations(incoming: List<Entry>, saved: List<Entry>): List<Entry> {
+    val hubs = setOf("CNS", "BNE", "OOL", "SYD", "MEL", "PER", "ADL", "YBCS", "YBBN", "YBCG", "YSSY", "YMML", "YPPH", "YPAD")
+    val rows = (saved + incoming).filter { !it.simulator && it.off != null && it.on != null }
+        .distinctBy { it.id }.groupBy { it.id.substringBefore('|').toLongOrNull() ?: it.date?.toEpochDay() }
+    val inferred = mutableMapOf<String, String>()
+    for (group in rows.values) {
+        val ordered = group.sortedBy { it.off }
+        val neighbors = ordered.zipWithNext().filter { (left, right) ->
+            val layover = requireNotNull(right.off).epochSecond - requireNotNull(left.on).epochSecond
+            layover in 0..6 * 3600 && left.destination == right.origin && left.destination.isNotBlank() &&
+                (left.destination !in hubs || left.origin == right.destination && left.type.isNotBlank() && left.type == right.type)
+        }
+        val components = mutableListOf<MutableList<Entry>>()
+        neighbors.forEach { (left, right) ->
+            if (components.lastOrNull()?.lastOrNull()?.id == left.id) components.last().add(right)
+            else components += mutableListOf(left, right)
+        }
+        for (component in components) {
+            val reg = component.map(Entry::registration).filter(String::isNotBlank).distinct().singleOrNull() ?: continue
+            component.filter { it.registration.isBlank() }.forEach { inferred[it.id] = reg }
+        }
+    }
+    return incoming.map { item ->
+        inferred[item.id]?.let { item.copy(raw = item.raw.copy().put("registration", it)) } ?: item
+    }
+}

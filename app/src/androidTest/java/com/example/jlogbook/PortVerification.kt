@@ -1,0 +1,599 @@
+package com.example.jlogbook
+
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.time.LocalDate
+
+@RunWith(AndroidJUnit4::class)
+class PortVerification {
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private fun sample(number: String = "JQ520"): Entry = json(
+        "kind" to "flight", "date" to "2025-09-13", "minutes" to 100, "number" to number,
+        "origin" to "SYD", "destination" to "MEL", "aircraftType" to "A320", "registration" to "VH-ABC",
+        "engineClass" to "multi", "conditions" to "both", "nightMinutes" to 25, "capacity" to "copilot"
+    ).asNative()
+
+    @Test fun populatedDevicePairingKeepsBothCopiesWithoutCountingAnOverlapTwice() {
+        val iphoneFlight = sample().raw
+        val ipadFlight = sample().raw
+        val iphoneOnly = sample("JQ521").raw
+        val ipadOnly = sample("JQ522").raw
+        val local = emptyBook().put("flights", JSONArray(listOf(iphoneFlight, iphoneOnly)))
+        val remote = emptyBook(local.text("identifier")).put("flights", JSONArray(listOf(ipadFlight, ipadOnly)))
+        val correction = correction(iphoneFlight.copy().put("registration", "VH-XYZ"))
+        local.put("flightCorrections", JSONArray(listOf(correction)))
+        val result = reconcileWebRecords(local, remote)
+        assertTrue(result.conflicts.isEmpty())
+        assertEquals(mapOf(iphoneFlight.text("id") to ipadFlight.text("id")), result.flightAliases)
+        val entries = effectiveEntries(result.book)
+        assertEquals(setOf(ipadFlight.text("id"), iphoneOnly.text("id"), ipadOnly.text("id")), entries.map(Entry::id).toSet())
+        assertEquals(300, entries.sumOf(Entry::block))
+        assertEquals("VH-XYZ", entries.single { it.id == ipadFlight.text("id") }.registration)
+        assertEquals(correction.text("id"), result.book.list("flightCorrections").single().text("id"))
+        assertTrue(reconcileWebRecords(result.book, result.book).book.same(result.book))
+    }
+
+    @Test fun populatedDevicePairingSeparatesTimedRepeatSectorsAndReviewsDifferentDetails() {
+        val day = LocalDate.of(2025, 9, 13).apple()
+        fun sector(offset: Long) = sample().raw.apply {
+            remove("loggedBlock")
+            put("offBlock", day + offset).put("onBlock", day + offset + 6000)
+        }
+        val local = emptyBook().put("flights", JSONArray(listOf(sector(0))))
+        val repeat = sector(7200)
+        val remote = emptyBook(local.text("identifier")).put("flights", JSONArray(listOf(repeat)))
+        assertEquals(2, reconcileWebRecords(local, remote).book.list("flights").size)
+
+        val matched = sector(0).put("registration", "VH-XYZ")
+        remote.put("flights", JSONArray(listOf(matched, repeat)))
+        val review = reconcileWebRecords(local, remote)
+        val difference = review.conflicts.single()
+        assertEquals(matched.text("id"), difference.remote.id)
+        val resolved = reconcileWebRecords(local, remote, mapOf(difference.key to true))
+        assertTrue(resolved.conflicts.isEmpty())
+        assertEquals(2, resolved.book.list("flights").size)
+        assertEquals("VH-ABC", effectiveEntries(resolved.book).single { it.id == matched.text("id") }.registration)
+    }
+
+    @Test fun callsignAircraftHistoryUsesLatestTypeOnTheFlightDate() {
+        val early = sample("JQ526H")
+        val later = early.copy(raw = early.raw.copy().put("aircraftType", "A321 NEO")
+            .put("loggedBlock", json("date" to LocalDate.of(2025, 9, 17).apple(), "minutes" to 100)))
+        val simulator = later.copy(simulator = true)
+        val history = FlightAircraftHistory(listOf(early, simulator, later))
+        assertEquals("A320 CEO", history.type(" jst0526 ", LocalDate.of(2025, 9, 16)))
+        assertEquals("A321 NEO", history.type("JQ526", LocalDate.of(2025, 9, 17)))
+        assertNull(history.type("JQ526", LocalDate.of(2025, 9, 12)))
+        assertNull(history.type("JQ999", LocalDate.of(2025, 9, 17)))
+        assertNull(history.type(" ", LocalDate.of(2025, 9, 17)))
+    }
+
+    @Test fun registrationAircraftHistoryFindsTheLatestRecordedType() {
+        val earlier = sample("").let { entry -> entry.copy(raw = entry.raw.copy().put("registration", "VH-ABC")) }
+        val later = earlier.copy(raw = earlier.raw.copy().put("registration", "VHVBC").put("aircraftType", "A321 NEO")
+            .put("loggedBlock", json("date" to LocalDate.of(2025, 9, 17).apple(), "minutes" to 100)))
+        val newer = earlier.copy(raw = earlier.raw.copy().put("registration", "VHABC").put("aircraftType", "A320 NEO")
+            .put("loggedBlock", json("date" to LocalDate.of(2025, 9, 18).apple(), "minutes" to 100)))
+        val history = FlightAircraftHistory(listOf(earlier, later, newer))
+        assertEquals("A320 CEO", history.typeForRegistration(" vh abc ", LocalDate.of(2025, 9, 17)))
+        assertEquals("A320 NEO", history.typeForRegistration("vh-abc", LocalDate.of(2025, 9, 18)))
+        assertEquals("A321 NEO", history.typeForRegistration("VH-VBC", LocalDate.of(2025, 9, 18)))
+        assertNull(history.typeForRegistration("VH-ZQZ", LocalDate.of(2025, 9, 18)))
+        assertNull(history.typeForRegistration("VH-", LocalDate.of(2025, 9, 18)))
+    }
+
+    @Test fun flightEditorInfersArrivalFromBlockTimes() {
+        val flight = sample().web().put("date", "2025-12-31").put("timing", "times")
+            .put("offTime", "21:00").put("onTime", "23:00")
+        val day = LocalDate.of(2025, 12, 31)
+        val sameDay = flight.asNative()
+        assertEquals(day.atClock("23:00"), sameDay.on)
+        assertEquals(120, sameDay.block)
+
+        flight.put("offTime", "23:00").put("onTime", "01:00")
+        val overnight = flight.asNative()
+        val nextDay = day.plusDays(1)
+        assertEquals(nextDay.atClock("01:00"), overnight.on)
+        assertEquals(120, overnight.block)
+
+        val existing = flight.put("onTime", "23:00").put("arrivalDate", nextDay.toString()).asNative()
+        flight.remove("arrivalDate")
+        assertEquals(existing.on, flight.asNative(existing).on)
+        assertTrue(runCatching { flight.asNative() }.isFailure)
+    }
+
+    @Test fun sharedCareerAppliesOnlyToUneditedProgression() {
+        val joined = LocalDate.of(2014, 1, 1)
+        val birthday = LocalDate.of(1980, 1, 1).apple()
+        val book = emptyBook().put("profile", json("fullName" to "Local Pilot", "dateOfBirth" to birthday))
+        val remote = json("career" to json("fullName" to "Shared Pilot", "dateOfBirth" to "1981-02-01T00:00:00Z",
+            "companyHistory" to json("joinedOn" to "2014-01-01T00:00:00Z", "joinedFleet" to "Boeing",
+                "training" to JSONArray(), "confirmedComplete" to true)))
+        val initial = applyLinkedCareer(book, remote)
+        val profile = initial.getJSONObject("profile")
+        assertEquals("Local Pilot", profile.text("fullName"))
+        assertEquals(birthday, profile.getDouble("dateOfBirth"), 0.0)
+        assertEquals(joined.apple(), profile.objectValue("companyHistory").getDouble("joinedOn"), 0.0)
+        assertTrue(profile.objectValue("companyHistory").getBoolean("confirmedComplete"))
+        assertEquals("1980-01-01T00:00:00Z", linkedCareerPayload(profile)!!.text("dateOfBirth"))
+        val update = remote.copy()
+        update.objectValue("career").objectValue("companyHistory").put("confirmedComplete", false)
+        val refreshed = applyLinkedCareer(initial, update)
+        assertFalse(refreshed.objectValue("profile").objectValue("companyHistory").getBoolean("confirmedComplete"))
+        val manual = initial.copy()
+        manual.objectValue("profile").objectValue("companyHistory").put("joinedFleet", "Airbus")
+        assertTrue(applyLinkedCareer(manual, update).same(manual))
+    }
+
+    @Test fun approvedProfileFillsMissingBirthDateWithoutRequiringCareerHistory() {
+        val shared = json("career" to json("fullName" to "Fixture Pilot", "dateOfBirth" to "1984-02-29T00:00:00Z"))
+        val book = emptyBook().put("profile", json("fullName" to "Local Pilot"))
+        val filled = applyLinkedCareer(book, shared).getJSONObject("profile")
+        assertEquals("Local Pilot", filled.text("fullName"))
+        assertEquals(LocalDate.of(1984, 2, 29).apple(), filled.getDouble("dateOfBirth"), 0.0)
+        assertTrue(filled.isNull("companyHistory"))
+        val received = applyLinkedCareer(emptyBook(), shared).getJSONObject("profile")
+        assertEquals("Fixture Pilot", received.text("fullName"))
+        assertEquals("1984-02-29T00:00:00Z", linkedCareerPayload(received)!!.text("dateOfBirth"))
+    }
+
+    @Test fun linkedOpeningTotalsAreAppliedOnceAndExcludedFromTheRollingPeriod() {
+        val local = emptyBook()
+        val opening = json("source" to "Previous logbook", "aircraft" to JSONArray(listOf(
+            json("type" to "C152", "engine" to "single", "instrumentMinutes" to 12, "credits" to JSONArray(listOf(
+                json("capacity" to "pic", "dayMinutes" to 600, "nightMinutes" to 30)
+            )))
+        )), "simulators" to JSONArray(listOf(json("type" to "Training simulator", "minutes" to 90))))
+        val remote = snapshot(local).put("openingBalance", opening)
+        val first = applyWebRecords(local, reconcileWebRecords(snapshot(local), remote).book)
+        val repeated = applyWebRecords(first, reconcileWebRecords(snapshot(first), remote).book)
+        assertEquals(600, balance(repeated, Period()).day)
+        assertEquals(30, balance(repeated, Period()).night)
+        assertEquals(90, balance(repeated, Period()).sim)
+        assertTrue(reconcileWebRecords(snapshot(first), snapshot(local)).book.optJSONObject("openingBalance").same(opening))
+        val different = remote.copy()
+        different.getJSONObject("openingBalance").getJSONArray("simulators").getJSONObject(0).put("minutes", 100)
+        assertTrue(runCatching { reconcileWebRecords(snapshot(first), different) }.isFailure)
+
+        val period = Period("Last 6 months")
+        val today = LocalDate.of(2026, 12, 9)
+        assertTrue(period.accepts(LocalDate.of(2026, 6, 9), today))
+        assertTrue(period.accepts(today, today))
+        assertFalse(period.accepts(LocalDate.of(2026, 6, 8), today))
+        assertFalse(period.accepts(today.plusDays(1), today))
+        assertFalse(period.accepts(null, today))
+        assertEquals(0, balance(repeated, period).day)
+        assertEquals(0, balance(repeated, period).sim)
+    }
+
+    @Test fun nativeFormatPreservesCorrectionsAndResolvesConflicts() {
+        val original = sample()
+        val baseline = editBook(emptyBook(), listOf(original), false)
+        val local = editBook(baseline, listOf(original.copy(raw = original.raw.copy().put("number", "JQ521"))), true)
+        val remote = editBook(baseline, listOf(original.copy(raw = original.raw.copy().put("number", "JQ522"))), true)
+        val conflict = reconcile(snapshot(local), snapshot(remote))
+        assertEquals(1, conflict.conflicts.size)
+        assertEquals(100, conflict.conflicts.first().local.block)
+        assertEquals(25, conflict.conflicts.first().local.night)
+        val selected = reconcile(snapshot(local), snapshot(remote), mapOf(original.key to true))
+        assertTrue(selected.conflicts.isEmpty())
+        assertEquals("JQ521", effectiveEntries(selected.book).single().number)
+        assertEquals(3, selected.book.list("flightCorrections").size)
+        assertTrue(validatedBackup(backup(selected.book)).same(selected.book))
+        val serverShape = baseline.copy()
+        val item = serverShape.list("flights").first()
+        item.put("onBlock", JSONObject.NULL)
+        assertTrue(reconcile(snapshot(baseline), snapshot(serverShape)).conflicts.isEmpty())
+    }
+
+    @Test fun cloudEnvelopeRoundTripsAndRejectsWrongKey() {
+        val book = editBook(emptyBook(), listOf(sample()), false)
+        val key = CloudKey.fresh()
+        val payload = json("version" to 1, "logbook" to backup(book), "preferences" to json("nightMode" to true, "usesCirium" to false))
+        val encrypted = key.seal(payload)
+        assertTrue(CloudKey.read(key.code).open(encrypted).same(payload))
+        assertFalse(runCatching { CloudKey.fresh().open(encrypted) }.isSuccess)
+    }
+
+    @Test fun opensSwiftCryptoKitBackupAndReadsRegistrationArchive() {
+        // Deterministic fixture produced by Swift CryptoKit with the same labels and envelope as iOS.
+        val recovery = "JL1-00010203-04050607-08090A0B-0C0D0E0F-10111213-14151617-18191A1B-1C1D1E1F"
+        val key = CloudKey.read(recovery)
+        assertEquals("1f520f17c044d400a91090bbb2793590e8b417ca58df1825a31a85c5a993cff8", key.bearer)
+        val testContext = InstrumentationRegistry.getInstrumentation().context
+        val encrypted = testContext.assets.open("swift-cloud-backup.bin").use { it.readBytes() }
+        val snapshot = key.open(encrypted)
+        assertTrue(snapshot.getJSONObject("preferences").getBoolean("nightMode"))
+        val archive = android.util.Base64.decode(snapshot.getString("registrationArchive"), android.util.Base64.DEFAULT)
+        validateRegistrationBackup(archive)
+        val flight = readMovements(archive).single()
+        assertEquals("JQ520", flight.number)
+        assertEquals("VH-ABC", flight.registration)
+    }
+
+    @Test fun matchesBundledTimedHistoryAndDiversionSuffix() {
+        fun sector(id: String, number: String, origin: String, destination: String, off: String, on: String) =
+            sample(number).let { entry ->
+                entry.copy(raw = entry.raw.copy().put("id", id).put("origin", origin).put("destination", destination)
+                    .put("offBlock", java.time.Instant.parse(off).apple()).put("onBlock", java.time.Instant.parse(on).apple())
+                    .put("registration", "").apply { remove("loggedBlock") })
+            }
+        val dated = sector("first", "JQ0564", "MEL", "BNE", "2023-02-16T00:25:00Z", "2023-02-16T02:35:00Z")
+        val wrongRoute = sector("second", "JQ564", "MEL", "SYD", "2023-02-16T00:25:00Z", "2023-02-16T02:35:00Z")
+        val lookup = RegistrationLookup(context)
+        assertEquals("VH-VQE", lookup.historical(listOf(dated, wrongRoute), emptyList()).single().registration)
+        val diverted = sector("third", "JQ526H", "MEL", "MEL", "2026-07-02T11:59:00Z", "2026-07-02T12:10:00Z")
+        val domestic = Movement("JQ526", "VH-VQE", java.time.Instant.parse("2026-07-02T12:02:00Z"), null, "YMML", "YSSY")
+        assertEquals("VH-VQE", lookup.local(listOf(diverted), listOf(domestic)).single().registration)
+        val afterTheDiversion = domestic.copy(departure = java.time.Instant.parse("2026-07-02T12:19:00Z"))
+        assertTrue(lookup.local(listOf(diverted), listOf(afterTheDiversion)).isEmpty())
+    }
+
+    @Test fun publicArchiveChecksPaginationAndUsesOnlyTheMatchingRoute() {
+        val start = java.time.Instant.parse("2026-11-22T00:10:00Z")
+        val flight = sample("JQ526H").let { entry -> entry.copy(raw = entry.raw.copy().put("registration", "")
+            .put("offBlock", start.apple()).put("onBlock", start.plusSeconds(6000).apple()).apply { remove("loggedBlock") }) }
+        var pages = 0
+        val stub = object : Transport() {
+            override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                              limit: Int, timeout: Int, prefixOnly: Boolean): Reply {
+                val uri = java.net.URI(url)
+                assertEquals("adsb.aero", uri.host)
+                if (method == "GET") {
+                    assertEquals("/api/v1/data-range", uri.path)
+                    return Reply(200, """{"first_date":"2023-02-16","last_date":"2026-11-28"}""".toByteArray())
+                }
+                assertEquals("/api/v1/query", uri.path)
+                val query = JSONObject(requireNotNull(body).toString(Charsets.UTF_8))
+                assertTrue(query.objectValue("match").list("or").any { it.text("callsign_prefix") == "JST526" })
+                val row = json("callsign" to "JST526", "registration" to "VH-ABC", "start_ts" to "2026-11-22T00:22:00Z",
+                    "end_ts" to "2026-11-22T01:46:00Z", "start_airport_ident" to "YSSY",
+                    "end_airport_ident" to "YMML", "requires_arrival_match" to true)
+                val page = if (pages++ == 0) {
+                    assertTrue(query.isNull("cursor"))
+                    json("flights" to JSONArray(listOf(row.copy().put("end_airport_ident", "YBBN"))), "cursor" to "next-fixture-page")
+                } else {
+                    assertEquals("next-fixture-page", query.text("cursor"))
+                    json("flights" to JSONArray(listOf(row)))
+                }
+                return Reply(200, page.toString().toByteArray())
+            }
+        }
+        val result = RegistrationLookup(context, stub).openArchive(listOf(flight), emptyList())
+        assertEquals(2, pages)
+        assertEquals("VH-ABC", result.single().registration)
+    }
+
+    @Test fun usesLegacyHistoricalSourcesOnlyWithCorroboratedEvidence() {
+        val testCache = java.io.File.createTempFile("jlogbook-history", ".cache", context.cacheDir)
+        assertTrue(testCache.delete() && testCache.mkdir())
+        try {
+            val localContext = object : android.content.ContextWrapper(context) {
+                override fun getCacheDir() = testCache
+            }
+            var calls = 0
+            val stub = object : Transport() {
+                override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                                  limit: Int, timeout: Int, prefixOnly: Boolean): Reply {
+                    calls++
+                    val request = java.net.URI(url)
+                    val payload = when (request.host) {
+                        "www.acarsd.org" -> {
+                            assertEquals("GET", method)
+                            val filters = request.query.split('&').associate { it.substringBefore('=') to it.substringAfter('=') }
+                            assertEquals("JQ0520", filters["flight"])
+                            """<span>FLT JQ0520</span><span>FROM ${filters["from"]}</span><span>TO ${filters["to"]}</span>
+                                <h2>1 message on this page</h2><table><tbody><tr>
+                                <td><a href="database-search.php?id=4">2021-08-03 02:41:00</a></td>
+                                <td>VH-ABC</td><td>JQ0520</td><td></td><td></td><td>YSSY-YMML</td><td>3L</td>
+                                </tr></tbody></table>""".trimIndent()
+                        }
+                        "adsb.16right.com" -> {
+                            assertEquals("POST", method)
+                            assertTrue(requireNotNull(body).toString(Charsets.UTF_8).contains("03%2F08%2F2021"))
+                            JSONArray(listOf(JSONArray(listOf("", "VH-XYZ", "03/08/2021 12:37:00", "03/08/2021 13:44:00",
+                                "JST520", "", "", "", "", "", "<span>YSSY</span> - <span>YMML</span>")))).toString()
+                        }
+                        else -> throw AssertionError("Unexpected live archive in instrumented test.")
+                    }
+                    return Reply(200, payload.toByteArray())
+                }
+            }
+            val start = java.time.Instant.parse("2021-08-03T02:30:00Z")
+            val flight = sample().let { entry -> entry.copy(raw = entry.raw.copy().put("registration", "")
+                .put("offBlock", start.apple()).put("onBlock", start.plusSeconds(6000).apple()).apply { remove("loggedBlock") }) }
+            val source = OpenRegistrationHistory(localContext, stub)
+            val lookup = RegistrationLookup(localContext)
+            assertEquals("VH-ABC", source.acars(listOf(flight), lookup::airport).single().registration)
+            val otherRoute = flight.copy(raw = flight.raw.copy().put("destination", "BNE"))
+            assertTrue(source.acars(listOf(otherRoute), lookup::airport).isEmpty())
+            assertEquals("VH-XYZ", lookup.local(listOf(flight), source.sixteenRight(listOf(flight))).single().registration)
+            assertEquals(2, calls)
+        } finally { testCache.deleteRecursively() }
+    }
+
+    @Test fun infersTheSameAircraftInEitherDirectionAtAnOutportAndOnAMatchingMainPortReturn() {
+        val originTime = java.time.Instant.parse("2026-01-06T02:00:00Z")
+        fun sector(id: String, origin: String, destination: String, hours: Long, registration: String, type: String = "A320 CEO") =
+            sample().let { entry -> entry.copy(raw = entry.raw.copy().put("id", id).put("registration", registration)
+                .put("aircraftType", type).put("origin", origin).put("destination", destination)
+                .put("offBlock", originTime.plusSeconds(hours * 3600).apple())
+                .put("onBlock", originTime.plusSeconds((hours + 1) * 3600).apple())) }
+        val outbound = sector("out", "SYD", "AYE", 0, "")
+        val inbound = sector("in", "AYE", "SYD", 2, "VH-VFO")
+        assertEquals("VH-VFO", inferRegistrations(listOf(outbound, inbound), emptyList()).first().registration)
+        val mainOutbound = sector("main-out", "SYD", "MEL", 0, "VH-VFO")
+        val mainInbound = sector("main-in", "MEL", "SYD", 2, "")
+        assertEquals("VH-VFO", inferRegistrations(listOf(mainOutbound, mainInbound), emptyList()).last().registration)
+        val differentType = sector("main-in", "MEL", "SYD", 2, "", "A320 NEO")
+        assertEquals("", inferRegistrations(listOf(mainOutbound, differentType), emptyList()).last().registration)
+    }
+
+    @Test fun rendersMultipagePaperLogbook() {
+        val rows = List(48) { i -> sample("JQ${500 + i}") }
+        val bytes = pdfExport(rows, json("fullName" to "Test Pilot"), null)
+        val paper = java.io.File.createTempFile("jlogbook-print", ".pdf", context.cacheDir)
+        try {
+            paper.writeBytes(bytes)
+            android.os.ParcelFileDescriptor.open(paper, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                android.graphics.pdf.PdfRenderer(descriptor).use { renderer ->
+                    assertTrue(renderer.pageCount > 1)
+                    renderer.openPage(0).use { page ->
+                        assertEquals(842, page.width)
+                        assertEquals(595, page.height)
+                        val bitmap = android.graphics.Bitmap.createBitmap(page.width, page.height, android.graphics.Bitmap.Config.ARGB_8888)
+                        try {
+                            page.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            assertNotEquals(bitmap.getPixel(0, 0), bitmap.getPixel(45, 50))
+                        } finally { bitmap.recycle() }
+                    }
+                }
+            }
+        } finally { paper.delete() }
+    }
+
+    @Test fun parsesRevisionAcrossMidnightWithSameFlight() {
+        val columns = listOf("Activity", "Checkin", "Start", "Dep", "Arr", "End", "Checkout", "AcType", "AcVersion", "DD", "Cat", "Activity Note")
+        val previous = listOf("JQ520", "", "13SEP26 23:45", "SYD", "MEL", "14SEP26 00:30", "", "320", "32N", "I", "FO", "")
+        val revised = previous.toMutableList().apply { this[2] = "14SEP26 00:15"; this[9] = "MF" }
+        fun row(cells: List<String>) = cells.joinToString(separator = "", prefix = "<tr>", postfix = "</tr>") { "<td>$it</td>" }
+        val html = "<h1>Roster revision</h1><p>Time mode: Local</p><table>" + row(listOf("Previous Roster")) +
+            row(columns) + row(previous) + row(listOf("New Roster")) + row(listOf("") + columns) + row(listOf("") + revised) + "</table>"
+        val preview = parseRevision(html)
+        assertEquals("Local", preview.timeMode)
+        val change = requireNotNull(preview.changes).single()
+        assertEquals(listOf("Start", "DD"), change.fields)
+        assertEquals(LocalDate.of(2026, 9, 14), change.new?.day)
+    }
+
+    @Test fun cwpDirectSyncShowsRevisionBeforeRequestingReports() {
+        val loginPath = "/CWP_WA/CWPLogin.aspx"
+        val revisionPath = "/CWP_WA/CWP_Revision.aspx"
+        val requests = mutableListOf<Pair<String, String>>()
+        val stub = object : Transport() {
+            override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                              limit: Int, timeout: Int, prefixOnly: Boolean): Reply {
+                val request = java.net.URI(url)
+                assertEquals("roc.jetstar.com", request.host)
+                assertEquals("https", request.scheme)
+                requests += method to request.path
+                return when (method to request.path) {
+                    "GET" to loginPath -> Reply(200, """
+                        <form><input name="__VIEWSTATE" type="hidden" value="synthetic"/>
+                        <input name="_login:ctrlUserName"/><input name="_login:ctrlPassword"/>
+                        <input name="_login:btnLogin" type="submit" value="Login"/></form>
+                    """.trimIndent().toByteArray(), cookies = listOf("session=fixture; Path=/CWP_WA; Secure"))
+                    "POST" to loginPath -> {
+                        assertTrue(headers.values.any { it.contains("session=fixture") })
+                        assertTrue(requireNotNull(body).toString(Charsets.UTF_8).contains("_login%3ActrlPassword=only-fixture"))
+                        Reply(302, ByteArray(0), revisionPath)
+                    }
+                    "GET" to revisionPath -> Reply(200, "<h1>Roster revision</h1><p>Previous roster · New roster</p>".toByteArray())
+                    else -> throw AssertionError("A roster report was requested while a revision was pending.")
+                }
+            }
+        }
+        val error = runCatching { CwpService(context, stub).download("fixture", "only-fixture", CwpRange.LATEST,
+            null, false, JSONObject(), emptyList()) }.exceptionOrNull()
+        assertTrue(error is CwpRevisionRequired)
+        assertEquals(listOf("GET" to loginPath, "POST" to loginPath, "GET" to revisionPath), requests)
+    }
+
+    @Test fun rosterOverlapKeepsImportedCreditAndAddsCrewWithoutDuplicatingEntry() {
+        val existing = sample()
+        val start = java.time.Instant.parse("2025-09-13T02:30:00Z")
+        val source = existing.copy(raw = existing.raw.copy().put("id", "test-cwp-sector").put("origin", "YSSY")
+            .put("destination", "YMML").put("registration", "VH-XYZ")
+            .put("offBlock", start.apple()).put("onBlock", start.plusSeconds(6000).apple()).apply {
+                remove("loggedBlock")
+                put("details", existing.details.copy().put("operatingCrew", JSONArray(listOf("P. TEST", "S. TEST")))
+                    .put("automaticCWPCapacity", "pic").put("pilotTimes",
+                        json("capacities" to JSONArray().put("pic").put(json("minutes" to 100)))))
+            })
+        val positions = RegistrationLookup(context)
+        val review = reconcileRosterImports(ImportReview(listOf(source), roster = true), listOf(existing), positions::airport)
+        assertTrue(review.entries.isEmpty())
+        val linked = applyRosterLink(existing, review.links.single().source, positions::airport)
+        assertEquals(existing.id, linked.id)
+        assertEquals("VH-ABC", linked.registration)
+        assertEquals(100, linked.allocations.getValue("copilot").whole("minutes"))
+        assertEquals(25, linked.night)
+        assertEquals("test-cwp-sector", linked.details.text("cwpSourceFlightID"))
+        assertEquals(listOf("P. TEST", "S. TEST"), linked.crew)
+        assertEquals(start, linked.off)
+        val duplicate = existing.copy(raw = existing.raw.copy().put("id", "other-existing-flight"))
+        val ambiguous = reconcileRosterImports(ImportReview(listOf(source), roster = true), listOf(existing, duplicate), positions::airport)
+        assertTrue(ambiguous.entries.isEmpty())
+        assertTrue(ambiguous.links.isEmpty())
+        assertEquals(1, ambiguous.warnings.size)
+    }
+
+    @Test fun logTenMixedRowPreservesBothFlightAndSimTime() = runBlocking {
+        val data = ("flight_flightDate\taircraftType_type\tflight_from\tflight_to\tflight_totalTime\tflight_pic\tflight_night\tflight_simulator\tflight_key\n" +
+            "2025-09-13\tA320\tSYD\tMEL\t1.5\t1.5\t0.5\t0.75\tfixture-1\n").toByteArray()
+        withContext(Dispatchers.Main) {
+            val engine = LocalInterchange(context)
+            try {
+                val review = engine.import(data, emptyList())
+                val entry = review.entries.single()
+                assertEquals(90, entry.block)
+                assertEquals(30, entry.night)
+                assertEquals(45, entry.details.objectValue("logTen").whole("simulatorMinutes"))
+                val exported = engine.export(listOf(entry), true).toString(Charsets.UTF_8)
+                assertTrue(exported.contains("flight_simulator"))
+                assertTrue(exported.contains("0.750000"))
+            } finally { engine.close() }
+        }
+    }
+
+    @Test fun pdfReportImportsAnOperatingSectorAndSimulator() {
+        val pdf = android.graphics.pdf.PdfDocument()
+        val page = pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, 1).create())
+        val ink = android.graphics.Paint().apply { textSize = 8f }
+        listOf(40f to "SYD", 264f to "13SEP25").forEach { (x, value) -> page.canvas.drawText(value, x, 100f, ink) }
+        fun draw(y: Float, vararg fields: Pair<Float, String>) = fields.forEach { (x, value) -> page.canvas.drawText(value, x, y, ink) }
+        draw(140f, 34f to "13SAT", 108f to "JQ520", 154f to "0600", 179f to "SYD", 212f to "0700", 245f to "MEL",
+            281f to "0830", 308f to "0900", 339f to "320")
+        draw(159f, 34f to "14SUN", 72f to "T", 108f to "ETS", 179f to "MEL", 212f to "0700", 245f to "MEL", 281f to "1100")
+        pdf.finishPage(page)
+        val bytes = java.io.ByteArrayOutputStream().also { pdf.writeTo(it); pdf.close() }.toByteArray()
+        val profile = json("fullName" to "Test Pilot", "companyHistory" to json("confirmedComplete" to true, "joinedFleet" to "Airbus",
+            "joinedOn" to LocalDate.of(2019, 1, 1).apple(), "training" to JSONArray(listOf(json(
+                "fleet" to "Airbus", "role" to "First Officer", "startedOn" to LocalDate.of(2019, 1, 1).apple())))))
+        val review = CwpService(context).readPdf(bytes, profile, emptyList())
+        assertEquals(2, review.days.size)
+        val sector = review.entries.single { !it.simulator }
+        assertEquals("JQ520", sector.number)
+        assertEquals(90, sector.block)
+        assertEquals(90, sector.allocations.getValue("copilot").whole("minutes"))
+        val sim = review.entries.single { it.simulator }
+        assertEquals(240, sim.block)
+        assertEquals("A320 CEO", sim.type)
+        assertEquals("ETS", sim.raw.text("rosterDutyCode"))
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+class PhoneScreens {
+    @get:Rule val phone = createAndroidComposeRule<MainActivity>()
+
+    @Test fun phoneNavigationAndPairingEntryPoint() {
+        phone.onNodeWithText("JLogbook").assertIsDisplayed()
+        phone.onNodeWithText("Add Flight").assertIsDisplayed()
+        phone.onNodeWithText("Sync").performClick()
+        phone.onNodeWithText("Finish setup to sync").assertIsDisplayed()
+        phone.onNodeWithText("Cancel").performClick()
+        phone.onNodeWithText("Graphs").performClick()
+        phone.onNodeWithText("Aircraft").assertIsDisplayed()
+        phone.onNodeWithText("Routes").performClick()
+        phone.onNodeWithText("Find a route").assertIsDisplayed()
+        phone.onNodeWithText("Settings").performClick()
+        phone.onNodeWithText("Logbook backups").assertIsDisplayed()
+        phone.onNodeWithText("Logbook export").assertIsDisplayed()
+        phone.onNodeWithText("Connect iPad").performClick()
+        phone.onNodeWithText("Start Sync from This Phone").assertIsDisplayed()
+        phone.onNodeWithText("Connect to iPad Logbook").performClick()
+        phone.onNodeWithText("Generate Linking Code").assertIsDisplayed()
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+class PairingIntegration {
+    @Test fun androidClaimsOnlyApprovedBookAndExchangesRecordsWithPairedIpad() {
+        val arguments = InstrumentationRegistry.getArguments()
+        val port = arguments.getString("fixtureServerPort")?.toIntOrNull()
+        val live = arguments.getString("livePairingSmoke") == "true"
+        org.junit.Assume.assumeTrue("Enable an explicit disposable pairing fixture", (port != null) != live)
+        val local = object : Transport() {
+            override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                              limit: Int, timeout: Int, prefixOnly: Boolean): Reply {
+                val root = java.net.URI(url)
+                require(root.scheme == "https" && root.host == "jtools.com.au" && root.path == "/JLogbook/api.php")
+                // Test-only bridge to the PHP fixture server. The production transport continues to require HTTPS.
+                java.net.Socket("127.0.0.1", requireNotNull(port)).use { socket ->
+                    socket.soTimeout = 8000
+                    val output = socket.getOutputStream()
+                    val request = buildString {
+                        append("$method ${root.rawPath}?${root.rawQuery} HTTP/1.0\r\n")
+                        append("Host: localhost\r\nConnection: close\r\n")
+                        headers.forEach { (name, value) -> append("$name: $value\r\n") }
+                        if (body != null) append("Content-Length: ${body.size}\r\n")
+                        append("\r\n")
+                    }
+                    output.write(request.toByteArray())
+                    body?.let { output.write(it) }
+                    output.flush()
+                    val response = socket.getInputStream().readBounded(limit + 16384).toString(Charsets.UTF_8)
+                    val status = response.lineSequence().first().split(' ')[1].toInt()
+                    return Reply(status, response.substringAfter("\r\n\r\n").toByteArray())
+                }
+            }
+        }
+        val web = if (live) WebApi() else WebApi(local)
+        val owner = token()
+        val android = token()
+        val book = emptyBook()
+        web.call("enable", owner, json("contents" to book))
+        try {
+            val draft = web.call("device-link-start", android, json("label" to "Android"))
+            assertTrue(draft.text("code").matches(Regex("[0-9]{4}")))
+            assertTrue(web.call("device-link-status", android).isNull("identifier"))
+            assertEquals(409, (runCatching {
+                web.call("device-link-finish", android, json("identifier" to book.text("identifier")))
+            }.exceptionOrNull() as ServiceError).status)
+            val request = web.call("device-link-preview", owner, json("code" to draft.text("code")))
+            assertEquals("Android", request.text("label"))
+            web.call("device-link-approve", owner, json("id" to request.text("id"), "label" to "iPad"))
+            val status = web.call("device-link-status", android)
+            assertEquals(book.text("identifier"), status.text("identifier"))
+            assertTrue(web.call("device-link-finish", android, json("identifier" to status.text("identifier"))).optBoolean("linked"))
+            val history = json("joinedOn" to "2014-01-01T00:00:00Z", "joinedFleet" to "Boeing", "confirmedComplete" to true,
+                "training" to JSONArray(listOf(
+                    json("id" to uuid(), "fleet" to "Boeing", "role" to "First Officer", "startedOn" to "2014-03-01T00:00:00Z"),
+                    json("id" to uuid(), "fleet" to "Boeing", "role" to "Captain", "startedOn" to "2020-01-01T00:00:00Z",
+                        "checkedToLineOn" to "2020-04-01T00:00:00Z"))))
+            web.call("career-sync", owner, json("careerVersion" to 0, "career" to json("fullName" to "Fixture Pilot", "dateOfBirth" to "1984-02-29T00:00:00Z", "companyHistory" to history)))
+            val receivedCareer = web.call("career-sync", android)
+            val receivedProfile = applyLinkedCareer(book, receivedCareer).getJSONObject("profile")
+            assertEquals("Fixture Pilot", receivedProfile.text("fullName"))
+            assertEquals(LocalDate.of(1984, 2, 29).apple(), receivedProfile.getDouble("dateOfBirth"), 0.0)
+            assertTrue(receivedProfile.objectValue("companyHistory").getBoolean("confirmedComplete"))
+            assertEquals("Captain", receivedProfile.objectValue("companyHistory").list("training").last().text("role"))
+            assertEquals(LocalDate.of(2020, 4, 1).apple(),
+                receivedProfile.objectValue("companyHistory").list("training").last().getDouble("checkedToLineOn"), 0.0)
+            val linked = web.call("download", android)
+            val flight = json("kind" to "flight", "date" to "2025-09-13", "minutes" to 100, "number" to "JQ520",
+                "origin" to "SYD", "destination" to "MEL", "aircraftType" to "A320", "registration" to "VH-ABC",
+                "engineClass" to "multi", "conditions" to "day", "capacity" to "copilot").asNative()
+            val updated = editBook(linked.getJSONObject("contents"), listOf(flight), false)
+            web.call("publish", android, json("revision" to linked.getInt("revision"), "contents" to updated))
+            val iPadBook = web.call("download", owner).getJSONObject("contents")
+            assertEquals("JQ520", effectiveEntries(iPadBook).single().number)
+            assertEquals(listOf("iPad", "Android"), web.call("devices-native", owner).list("devices").map { it.text("label") })
+            val other = editBook(iPadBook, listOf(flight.copy(raw = flight.raw.copy().put("registration", "VH-XYZ"))), true)
+            val revision = web.call("status", owner).getInt("revision")
+            web.call("publish", owner, json("revision" to revision, "contents" to other))
+            val received = web.call("download", android).getJSONObject("contents")
+            val merge = reconcile(snapshot(updated), received)
+            assertTrue(merge.conflicts.isEmpty())
+            assertEquals("VH-XYZ", effectiveEntries(merge.book).single().registration)
+        } finally {
+            val status = web.call("status", owner)
+            web.call("disable", owner, json("revision" to status.getInt("revision")))
+        }
+    }
+}

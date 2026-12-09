@@ -1,0 +1,905 @@
+package com.example.jlogbook
+
+import android.app.Application
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.time.LocalDate
+
+internal data class Message(
+    val title: String, val text: String, val symbol: String = "!", val primary: String = "OK",
+    val cancel: String? = null, val action: (() -> Unit)? = null, val destructive: Boolean = false
+)
+
+internal data class PairDraft(val token: String, val code: String, val expires: Instant, val identifier: String? = null)
+internal data class PendingSync(val local: JSONObject, val remote: JSONObject, val revision: Int, val conflicts: List<EntryConflict>)
+
+internal class LogbookState(application: Application) : AndroidViewModel(application) {
+    private val store = BookStore(application)
+    private val preferences = application.getSharedPreferences("logbook-preferences$subscriptionSandboxSuffix", Context.MODE_PRIVATE)
+    private val secrets = DeviceSecrets(application)
+    private val web = WebApi()
+    private val cloud = CloudApi()
+    private val cwp = CwpService(application)
+    private val regoLookup by lazy { RegistrationLookup(application) }
+    private val archiveFile = android.util.AtomicFile(java.io.File(application.filesDir, "RegistrationArchive$subscriptionSandboxSuffix.json"))
+    private val recoveryFile = android.util.AtomicFile(java.io.File(application.filesDir, "CloudRestoreRecovery$subscriptionSandboxSuffix.json"))
+    private var credential = loadSecret("web")
+    private var lastSharedReport: String? = null
+    private var activeWork: Job? = null
+    private val webSyncMutex = Mutex()
+    private var lastCloudBackup = preferences.getString("lastCloudBackup", null)
+    private var cloudKey = loadSecret("cloud")?.text("key")?.let { runCatching { CloudKey.read(it) }.getOrNull() }
+
+    var book by mutableStateOf(store.current)
+        private set
+    var entries by mutableStateOf(effectiveEntries(book))
+        private set
+    var night by mutableStateOf(preferences.getBoolean("night", true))
+        private set
+    var busy by mutableStateOf<String?>(null)
+        private set
+    var rosterSyncProgress by mutableStateOf<RosterSyncProgress?>(null)
+        private set
+    var canStopWork by mutableStateOf(false)
+        private set
+    var message by mutableStateOf<Message?>(store.loadError?.let { Message("Logbook unavailable", it) })
+    var toast by mutableStateOf<String?>(null)
+    var webEnabled by mutableStateOf(credential != null)
+        private set
+    var pairedIPad by mutableStateOf(credential != null && preferences.getBoolean("pairedIPad", false))
+        private set
+    var lastSync by mutableStateOf<Instant?>(null)
+        private set
+    var automaticSync by mutableStateOf(preferences.getBoolean("automaticSync", false))
+        private set
+    var automaticCloud by mutableStateOf(preferences.getBoolean("automaticCloud", false))
+        private set
+    var shareReports by mutableStateOf(preferences.getBoolean("shareReports", false))
+        private set
+    var cloudConnected by mutableStateOf(cloudKey != null)
+        private set
+    var signInCode by mutableStateOf<JSONObject?>(null)
+        private set
+    var pair by mutableStateOf(loadSecret("pair")?.let(::decodePair))
+        private set
+    var pendingSync by mutableStateOf<PendingSync?>(null)
+        private set
+    var customAircraft by mutableStateOf(runCatching { JSONArray(preferences.getString("aircraftTypes", "[]")).strings() }.getOrDefault(emptyList()))
+        private set
+    var groups by mutableStateOf(runCatching { JSONArray(preferences.getString("groups", "[]")).objects() }.getOrDefault(emptyList()))
+        private set
+    var crewRoles by mutableStateOf(book.objectValue("crewRoleOverrides"))
+        private set
+    var cwpAccount by mutableStateOf(loadSecret("cwp")?.text("username"))
+        private set
+    var importReview by mutableStateOf<ImportReview?>(null)
+    var revision by mutableStateOf<CwpRevision?>(null)
+        private set
+    val hasProfile get() = profile.text("fullName").isNotBlank()
+    val hasPilotDetails get() = hasProfile && profile.number("dateOfBirth") != null
+    val profile get() = book.objectValue("profile")
+    val history get() = profile.objectValue("companyHistory")
+    val canSyncRoster get() = hasProfile && history.optBoolean("confirmedComplete")
+    val cloudRecoveryCode get() = cloudKey?.code
+
+    private fun loadSecret(name: String) = runCatching { secrets.read(name) }.getOrNull()
+
+    fun setNight() {
+        night = !night
+        preferences.edit().putBoolean("night", night).apply()
+    }
+
+    fun setAutoSync(value: Boolean) {
+        automaticSync = value
+        preferences.edit().putBoolean("automaticSync", value).apply()
+    }
+
+    fun setAutoCloud(value: Boolean) {
+        automaticCloud = value
+        preferences.edit().putBoolean("automaticCloud", value).apply()
+    }
+
+    fun updateReportSharing(value: Boolean) = work("Updating report sharing…") {
+        val key = boundToken()
+        val projection = if (value) reportProjection(book, entries) else null
+        io { web.call("reports", key, json("reports" to projection)) }
+        lastSharedReport = projection?.let { digest(it.canonical().toByteArray()).hex() }
+        shareReports = value
+        preferences.edit().putBoolean("shareReports", value).apply()
+    }
+
+    fun rememberAircraft(type: String) {
+        val name = aircraftName(type)
+        if (name.isBlank() || customAircraft.any { it.equals(name, true) }) return
+        customAircraft = (customAircraft + name).sorted()
+        preferences.edit().putString("aircraftTypes", JSONArray(customAircraft).toString()).apply()
+    }
+
+    fun lastRosterRange() = runCatching { CwpRange.valueOf(preferences.getString("rosterRange", CwpRange.FROM.name)!!) }
+        .getOrDefault(CwpRange.FROM)
+
+    fun lastRosterMonth() = preferences.getString("rosterMonth", null) ?: java.time.YearMonth.now().minusMonths(6).toString()
+
+    fun rememberRosterRange(range: CwpRange, month: String) {
+        preferences.edit().putString("rosterRange", range.name).putString("rosterMonth", month).apply()
+    }
+
+    fun saveGroup(group: JSONObject, removing: Boolean = false) {
+        val updated = groups.filterNot { it.text("id") == group.text("id") } + if (removing) emptyList() else listOf(group)
+        preferences.edit().putString("groups", JSONArray(updated).toString()).apply()
+        groups = updated
+    }
+
+    fun saveCrewRole(name: String, role: String?) {
+        save("Crew role") {
+            val changed = book.copy()
+            val roles = changed.objectValue("crewRoleOverrides")
+            if (role == null) roles.remove(crewKey(name)) else roles.put(crewKey(name), role)
+            changed.put("crewRoleOverrides", roles)
+            commit(changed)
+        }
+    }
+
+    private fun save(title: String, block: () -> Unit) {
+        if (busy != null) return
+        try { block() } catch (error: Exception) {
+            message = Message(title, error.localizedMessage ?: "JLogbook couldn’t save your changes.")
+        }
+    }
+
+    fun showError(title: String, error: Throwable) {
+        if (error is CancellationException) return
+        message = Message(title, when (error) {
+            is javax.crypto.AEADBadTagException -> "This backup couldn’t be decrypted with that recovery code."
+            is java.net.UnknownHostException, is java.net.ConnectException -> "The service is unreachable. Check your connection and try again."
+            is java.net.SocketTimeoutException -> "The service took too long to respond. Try again."
+            is CwpError, is ServiceError, is IllegalArgumentException, is IllegalStateException ->
+                error.localizedMessage ?: "JLogbook couldn’t complete the request."
+            else -> "JLogbook couldn’t complete the request."
+        })
+    }
+
+    fun work(title: String, cancellable: Boolean = false, task: suspend () -> Unit) {
+        if (busy != null) return
+        busy = title
+        canStopWork = cancellable
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try { task() }
+            catch (error: CancellationException) { throw error }
+            catch (error: Exception) { showError(title.trimEnd('…', '.'), error) }
+            finally {
+                canStopWork = false
+                busy = null
+                activeWork = null
+            }
+        }
+        activeWork = job
+        job.start()
+    }
+
+    fun stopWork() {
+        if (!canStopWork) return
+        canStopWork = false
+        busy = "Stopping…"
+        activeWork?.cancel()
+    }
+
+    internal suspend fun <T> io(task: () -> T): T = runInterruptible(Dispatchers.IO, task)
+
+    private fun commit(next: JSONObject, restore: Boolean = false) {
+        store.commit(next, restore)
+        book = next
+        entries = effectiveEntries(next)
+        crewRoles = next.objectValue("crewRoleOverrides")
+    }
+
+    fun saveEntry(entry: Entry, onDone: () -> Unit) = save("Save entry") {
+        commit(editBook(book, listOf(entry), updateExisting = true))
+        toast = if (entry.simulator) "Simulator session saved" else "Flight saved"
+        onDone()
+    }
+
+    fun restoreEntry(entry: Entry, old: JSONObject, onDone: () -> Unit) = save("Restore entry") {
+        commit(editBook(book, listOf(Entry(entry.simulator, old)), updateExisting = true))
+        toast = "Earlier entry restored"
+        onDone()
+    }
+
+    fun saveProfile(details: JSONObject, onDone: () -> Unit) = save("Pilot profile") {
+        commit(book.copy().put("profile", details))
+        onDone()
+    }
+
+    fun restoreBackup(document: JSONObject, cloudSnapshot: JSONObject? = null, onDone: () -> Unit = {}) = save("Restore backup") {
+        val restored = validatedBackup(document)
+        val local = book
+        val adopt = entries.isEmpty() && credential == null && !hasProfile && local.isNull("openingBalance") && local.isNull("roster")
+        val next = if (store.loadError != null || adopt) restored else {
+            val incoming = restored.copy().put("identifier", local.text("identifier"))
+            val merged = reconcile(snapshot(local), snapshot(incoming))
+            require(merged.conflicts.isEmpty()) { "This backup contains a different version of an entry. Review the logbook before restoring." }
+            val result = local.copy()
+            recordKeys.forEach { result.put(it, merged.book.getJSONArray(it)) }
+            if (result.isNull("profile")) restored.optJSONObject("profile")?.let { result.put("profile", it) }
+            restored.optJSONObject("openingBalance")?.let { result.put("openingBalance", mergeOpeningBalances(result.optJSONObject("openingBalance"), it)) }
+            listOf("registrationMatches", "mainPortRegistrationMatches", "crewRoleOverrides").forEach { key ->
+                restored.optJSONObject(key)?.let { imported ->
+                    val retained = result.objectValue(key)
+                    imported.keys().forEach { field -> if (retained.isNull(field)) retained.put(field, imported.get(field)) }
+                    result.put(key, retained)
+                }
+            }
+            val literal = (result.optJSONArray("literalRegistrationIDs")?.strings().orEmpty() +
+                restored.optJSONArray("literalRegistrationIDs")?.strings().orEmpty()).distinct()
+            if (literal.isNotEmpty()) result.put("literalRegistrationIDs", JSONArray(literal))
+            restored.optJSONObject("roster")?.let { roster ->
+                val days = mergeRosterDays(result.objectValue("roster").list("days"), roster.list("days"))
+                result.put("roster", json("days" to JSONArray(days)))
+            }
+            result
+        }
+        val incomingArchive = cloudSnapshot?.takeUnless { it.isNull("registrationArchive") }?.let {
+            val encoded = it.getString("registrationArchive")
+            require(encoded.length <= 85_333_336) { "The registration archive exceeds 64 MB." }
+            android.util.Base64.decode(encoded, android.util.Base64.DEFAULT).also(::validateRegistrationBackup)
+        }
+        val priorArchive = if (cloudSnapshot != null) readArchiveBytes() else null
+        if (cloudSnapshot != null) {
+            val recovery = json("version" to 1, "logbook" to backup(local), "preferences" to backupPreferences())
+            if (priorArchive != null) recovery.put("registrationArchive",
+                android.util.Base64.encodeToString(priorArchive, android.util.Base64.NO_WRAP))
+            writeAtomic(recoveryFile, recovery.toString().toByteArray())
+        }
+        if (incomingArchive != null) writeAtomic(archiveFile, incomingArchive)
+        try {
+            commit(next, restore = true)
+        } catch (error: Exception) {
+            if (incomingArchive != null) {
+                try {
+                    if (priorArchive == null) archiveFile.delete() else writeAtomic(archiveFile, priorArchive)
+                } catch (rollback: Exception) {
+                    error.addSuppressed(rollback)
+                }
+            }
+            throw error
+        }
+        cloudSnapshot?.optJSONObject("preferences")?.let(::restorePreferences)
+        toast = "Backup restored"
+        onDone()
+    }
+
+    fun webCheck(onResult: (JSONObject) -> Unit) = webAction("Checking Web access…", "status", onResult = onResult)
+
+    private fun boundToken(): String {
+        val saved = credential ?: error("Connect Web access first.")
+        check(saved.text("identifier").equals(book.text("identifier"), ignoreCase = true)) {
+            "This device is connected to a different logbook."
+        }
+        return saved.text("token")
+    }
+
+    fun enableWeb(forDeviceSync: Boolean = false, onDone: () -> Unit) =
+        work(if (forDeviceSync) "Setting up device sync…" else "Enabling Web access…") {
+            check(credential == null) { "Web access is already connected." }
+            commit(book.copy())
+            val current = snapshot(book)
+            val identity = current.text("identifier")
+            val enrollment = loadSecret("web-enrollment")?.takeIf { it.text("identifier") == identity }
+                ?: json("token" to token(), "identifier" to identity).also { secrets.write("web-enrollment", it) }
+            io { web.call("enable", enrollment.text("token"), json("contents" to current)) }
+            secrets.write("web", enrollment)
+            credential = enrollment
+            webEnabled = true
+            secrets.write("web-enrollment", null)
+            lastSync = Instant.now()
+            onDone()
+        }
+
+    private fun rememberPairedIPad(value: Boolean) {
+        pairedIPad = value
+        preferences.edit().putBoolean("pairedIPad", value).apply()
+    }
+
+    suspend fun refreshIPadConnection(): Boolean {
+        val key = boundToken()
+        val devices = io { web.call("devices-native", key) }.list("devices")
+        if (credential?.text("token") == key) {
+            rememberPairedIPad(devices.any { !it.optBoolean("current") && it.text("label") == "iPad" })
+        }
+        return pairedIPad
+    }
+
+    fun disconnectWeb(onDone: () -> Unit) = save("Disconnect Web access") {
+        clearWebConnection()
+        onDone()
+    }
+
+    fun disconnectIPad(onDone: () -> Unit) = work("Disconnecting this phone…") {
+        val key = boundToken()
+        try {
+            io { web.call("device-unlink", key, json("self" to true)) }
+        } catch (error: ServiceError) {
+            // Older servers do not support removing this device from the account list.
+            if (error.code !in setOf("invalid_device", "web_access_off")) throw error
+        }
+        clearWebConnection()
+        onDone()
+    }
+
+    private fun clearWebConnection() {
+        secrets.write("web", null)
+        secrets.write("web-enrollment", null)
+        savePair(null)
+        credential = null
+        webEnabled = false
+        rememberPairedIPad(false)
+        signInCode = null
+        lastSync = null
+        pendingSync = null
+        lastSharedReport = null
+        setAutoSync(false)
+    }
+
+    fun disableWeb(onDone: () -> Unit) = work("Disabling Web access…") {
+        val key = boundToken()
+        io {
+            val status = web.call("status", key)
+            web.call("disable", key, json("revision" to status.getInt("revision")))
+        }
+        clearWebConnection()
+        onDone()
+    }
+
+    fun browserCode() = webAction("Generating sign-in code…", "code", json()) { signInCode = it }
+
+    fun startPair() = work("Generating linking code…") {
+        check(credential == null) { "This device is already connected." }
+        val privateToken = token()
+        val response = io { web.call("device-link-start", privateToken, json("label" to "Android")) }
+        val draft = PairDraft(privateToken, response.getString("code"), Instant.now().plusSeconds(response.getLong("expiresIn")))
+        savePair(draft)
+    }
+
+    private fun decodePair(value: JSONObject) = PairDraft(value.getString("token"), value.getString("code"),
+        Instant.ofEpochSecond(value.getLong("expires")), value.text("identifier").ifBlank { null })
+
+    private fun savePair(draft: PairDraft?) {
+        secrets.write("pair", draft?.let { json("token" to it.token, "code" to it.code, "expires" to it.expires.epochSecond, "identifier" to it.identifier) })
+        pair = draft
+    }
+
+    suspend fun pollPair() {
+        val draft = pair?.takeIf { it.identifier == null } ?: return
+        try {
+            val result = io { web.call("device-link-status", draft.token) }
+            if (pair != draft) return
+            val identifier = result.text("identifier")
+            if (identifier.isNotEmpty()) savePair(draft.copy(identifier = identifier))
+        } catch (error: ServiceError) {
+            if (error.code == "device_link_expired" && pair == draft) {
+                savePair(null)
+                showError("Link another device", error)
+            }
+        }
+    }
+
+    fun finishPair(onDone: () -> Unit) = work("Linking this device…") {
+        val draft = pair ?: error("Generate a linking code first.")
+        val identifier = draft.identifier ?: error("Approve this device on your iPad first.")
+        require(UUIDCheck(identifier))
+        check(credential == null || credential?.text("token") == draft.token) { "This device is already connected." }
+        val download = io {
+            web.call("device-link-finish", draft.token, json("identifier" to identifier))
+            web.call("download", draft.token)
+        }
+        val remote = download.getJSONObject("contents")
+        val original = book.copy().put("identifier", identifier)
+        val merged = reconcileWebRecords(snapshot(original), remote, airport = regoLookup::airport)
+        val next = if (merged.conflicts.isEmpty()) applyWebRecords(original, merged.book, merged.flightAliases) else original
+        commit(syncLinkedCareer(next, draft.token))
+        val saved = json("identifier" to identifier, "token" to draft.token)
+        secrets.write("web", saved)
+        credential = saved
+        webEnabled = true
+        savePair(null)
+        pendingSync = if (merged.conflicts.isEmpty()) null else PendingSync(snapshot(original), remote, download.getInt("revision"), merged.conflicts)
+        try {
+            refreshIPadConnection()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // The completed link remains usable; Settings can refresh its status.
+        }
+        if (merged.conflicts.isEmpty()) {
+            try {
+                exchange()
+                toast = "Device linked. Logbook synced."
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                toast = "Device linked. Use Sync now to finish the first sync."
+            }
+        }
+        if (pendingSync != null) toast = "Device linked. Review sync changes in Settings."
+        setAutoSync(true)
+        onDone()
+    }
+
+    fun sync(choices: Map<String, Boolean>? = null) = work("Syncing logbook…") {
+        webSyncMutex.withLock { syncWithRetry(choices) }
+        if (pendingSync == null) toast = "Logbook is up to date"
+    }
+
+    fun syncAutomatically() {
+        viewModelScope.launch {
+            if (!automaticSync || !webEnabled || busy != null || pendingSync != null || !webSyncMutex.tryLock()) return@launch
+            try {
+                syncWithRetry(quiet = true)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Automatic failures are retried on the next scheduled sync.
+            } finally {
+                webSyncMutex.unlock()
+            }
+        }
+    }
+
+    private suspend fun syncWithRetry(choices: Map<String, Boolean>? = null, quiet: Boolean = false) {
+        try {
+            exchange(choices, quiet)
+        } catch (error: ServiceError) {
+            if (error.status != 409 || choices != null) throw error
+            exchange(quiet = quiet)
+        }
+    }
+
+    private suspend fun exchange(choices: Map<String, Boolean>? = null, quiet: Boolean = false) {
+        val source = book
+        val key = boundToken()
+        // Any edit or foreground operation takes precedence over an automatic exchange.
+        fun canApply() = book === source && credential?.text("token") == key &&
+            (!quiet || automaticSync && busy == null)
+        if (!canApply()) return
+
+        val local = snapshot(source)
+        val downloaded = io { web.call("download", key) }
+        val rev = downloaded.getInt("revision")
+        val remote = downloaded.getJSONObject("contents")
+        if (!canApply()) return
+
+        if (choices != null) {
+            val pending = pendingSync
+            val stillCurrent = pending != null && rev == pending.revision &&
+                withContext(Dispatchers.Default) { pending.local.same(local) }
+            if (!stillCurrent) {
+                val refreshed = withContext(Dispatchers.Default) { reconcileWebRecords(local, remote, airport = regoLookup::airport) }
+                if (!canApply()) return
+                pendingSync = PendingSync(local, remote, rev, refreshed.conflicts).takeIf { refreshed.conflicts.isNotEmpty() }
+                error("The logbook changed during review. Load the latest entries and try again.")
+            }
+        }
+
+        val result = withContext(Dispatchers.Default) { reconcileWebRecords(local, remote, choices.orEmpty(), regoLookup::airport) }
+        if (!canApply()) return
+        if (result.conflicts.isNotEmpty()) {
+            pendingSync = PendingSync(local, remote, rev, result.conflicts)
+            return
+        }
+
+        val shouldPublish = withContext(Dispatchers.Default) { !result.book.same(remote) }
+        if (!canApply()) return
+        if (shouldPublish) io { web.call("publish", key, json("revision" to rev, "contents" to result.book)) }
+        if (!canApply()) return
+
+        val next = withContext(Dispatchers.Default) {
+            applyWebRecords(source, result.book, result.flightAliases)
+        }
+        if (!canApply()) return
+        val withCareer = syncLinkedCareer(next, key, ::canApply)
+        val changed = withContext(Dispatchers.Default) {
+            !local.same(result.book) || !withCareer.objectValue("profile").same(source.objectValue("profile")) ||
+                withCareer.text("linkedCareerFingerprint") != source.text("linkedCareerFingerprint")
+        }
+        if (!canApply()) return
+        if (changed) commit(withCareer)
+        pendingSync = null
+        lastSync = Instant.now()
+
+        if (shareReports) {
+            val sharedBook = book
+            val sharedEntries = entries
+            val (projection, stamp) = withContext(Dispatchers.Default) {
+                val reports = reportProjection(sharedBook, sharedEntries)
+                reports to digest(reports.canonical().toByteArray()).hex()
+            }
+            if (credential?.text("token") != key || book !== sharedBook || !shareReports) return
+            if (stamp != lastSharedReport) {
+                io { web.call("reports", key, json("reports" to projection)) }
+                if (credential?.text("token") == key) lastSharedReport = stamp
+            }
+        }
+        if (credential?.text("token") == key) io { runCatching { web.call("sync-receipt", key, json()) } }
+    }
+
+    private suspend fun syncLinkedCareer(
+        book: JSONObject, key: String, canPublish: () -> Boolean = { true }
+    ): JSONObject = try {
+        val shared = io { web.call("career-sync", key) }
+        val local = linkedCareerPayload(book.objectValue("profile"))
+        val remote = shared.optJSONObject("career")
+        if (shared.optBoolean("canPublish") && local != null) {
+            val desired = remote?.copy() ?: JSONObject()
+            local.keys().forEach { field -> desired.put(field, local.get(field)) }
+            if (desired.same(remote)) {
+                applyLinkedCareer(book, shared)
+            } else if (canPublish()) {
+                val published = io {
+                    web.call("career-sync", key, json("careerVersion" to shared.getInt("careerVersion"), "career" to desired))
+                }
+                applyLinkedCareer(book, published)
+            } else book
+        } else applyLinkedCareer(book, shared)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        book
+    }
+
+    fun webAction(title: String, action: String, body: JSONObject? = null, onResult: (JSONObject) -> Unit) =
+        work(title) { val key = boundToken(); onResult(io { web.call(action, key, body) }) }
+
+    suspend fun billingConfiguration(): JSONObject = io { web.call("subscription-config") }
+
+    val billingIdentity: String? get() = runCatching { boundToken() }.getOrNull()
+
+    fun cachedBillingAccount(): JSONObject? = loadSecret("subscription")
+        ?.takeIf { billingIdentity == it.text("identity") && it.optLong("cachedUntil") > Instant.now().epochSecond }
+
+    suspend fun billingAccount(reference: String? = null): JSONObject {
+        val token = boundToken()
+        val status = io {
+            if (reference == null) web.call("subscription-status", token)
+            else web.call("subscription-verify", token, json("store" to "google", "reference" to reference))
+        }
+        check(boundToken() == token) { "The connected JLogbook account changed. Check your subscription again." }
+        val cached = if (status.optBoolean("active")) {
+            val offlineExpiry = Instant.now().plusSeconds(7L * 86400).epochSecond
+            status.put("cachedUntil", minOf(status.getLong("expiresAt"), offlineExpiry))
+            status.copy().put("identity", token)
+        } else null
+        secrets.write("subscription", cached)
+        return status
+    }
+
+    fun uploadProfile() = work("Transferring pilot profile…") {
+        check(hasPilotDetails) { "Add your name and date of birth to send your pilot profile." }
+        val key = boundToken()
+        val local = profile.asWebProfile(true)
+        io {
+            val current = web.call("profile-sync", key)
+            web.call("profile-sync", key, json("profileVersion" to current.getInt("profileVersion"), "profile" to local))
+        }
+        toast = "Pilot profile sent"
+    }
+
+    fun downloadProfile(onResult: (JSONObject) -> Unit) = webAction("Downloading pilot profile…", "profile-sync") {
+        val received = it.optJSONObject("profile") ?: error("No pilot profile has been shared.")
+        onResult(received.asWebProfile(false))
+    }
+
+    fun recoverWeb(code: String, onDone: () -> Unit) = work("Recovering Web access…") {
+        check(credential == null) { "Disconnect this device’s current account first." }
+        val privateToken = token()
+        val (identifier, downloaded) = io {
+            val request = json("key" to code.trim())
+            val identity = web.call("recovery-preview", request = request).getString("identifier")
+            web.call("recover", privateToken, request.put("identifier", identity))
+            identity to web.call("download", privateToken).getJSONObject("contents")
+        }
+        val original = book.copy().put("identifier", identifier)
+        val merged = reconcileWebRecords(snapshot(original), downloaded, airport = regoLookup::airport)
+        commit(if (merged.conflicts.isEmpty()) applyWebRecords(original, merged.book, merged.flightAliases) else original)
+        val saved = json("identifier" to identifier, "token" to privateToken)
+        secrets.write("web", saved)
+        credential = saved
+        webEnabled = true
+        exchange()
+        onDone()
+    }
+
+    fun cloudSetup(code: String?, onDone: () -> Unit) = work(if (code == null) "Setting up Cloud Backup…" else "Connecting Cloud Backup…") {
+        val pending = loadSecret("cloud-enrollment")?.text("key")
+        val key = when {
+            code != null -> CloudKey.read(code)
+            pending != null -> CloudKey.read(pending)
+            else -> CloudKey.fresh().also { secrets.write("cloud-enrollment", json("key" to it.code)) }
+        }
+        io { if (code == null) cloud.enroll(key) else cloud.versions(key) }
+        secrets.write("cloud", json("key" to key.code))
+        secrets.write("cloud-enrollment", null)
+        cloudKey = key
+        cloudConnected = true
+        lastCloudBackup = null
+        onDone()
+    }
+
+    fun cloudVersions(onResult: (List<JSONObject>) -> Unit) = work("Loading Cloud Backups…") {
+        val key = cloudKey ?: error("Connect Cloud Backup first.")
+        onResult(io { cloud.versions(key) })
+    }
+
+    fun cloudSave(quiet: Boolean = false) = work("Encrypting logbook backup…") {
+        val key = cloudKey ?: error("Connect Cloud Backup first.")
+        val current = book
+        val settings = backupPreferences()
+        val archived = io { readArchiveBytes() }
+        val stamp = io {
+            val data = java.security.MessageDigest.getInstance("SHA-256")
+            data.update(current.canonical().toByteArray())
+            data.update(settings.canonical().toByteArray())
+            if (archived != null) data.update(archived)
+            data.digest().hex()
+        }
+        if (quiet && lastCloudBackup == stamp) return@work
+        val document = json("version" to 1, "logbook" to backup(current), "preferences" to settings)
+        if (archived != null) document.put("registrationArchive", android.util.Base64.encodeToString(archived, android.util.Base64.NO_WRAP))
+        io { cloud.upload(key, document) }
+        lastCloudBackup = stamp
+        preferences.edit().putString("lastCloudBackup", stamp).apply()
+        if (!quiet) toast = "Cloud backup saved"
+    }
+
+    private fun backupPreferences(): JSONObject {
+        fun encode(data: Any) = android.util.Base64.encodeToString(data.toString().toByteArray(), android.util.Base64.NO_WRAP)
+        val filters = groups.filterNot { item -> presets.any { it.text("id") == item.text("id") } }.map { item ->
+            item.copy().apply {
+                remove("targetFlights")
+                remove("targetMinutes")
+                if (text("capacity").isBlank()) remove("capacity")
+            }
+        }
+        val targets = JSONArray()
+        groups.filter { !it.isNull("targetFlights") || !it.isNull("targetMinutes") }.forEach { item ->
+            targets.put(item.text("id")).put(json("flights" to item.number("targetFlights")?.toInt(),
+                "minutes" to item.number("targetMinutes")?.toInt()))
+        }
+        val mode = when (lastRosterRange()) { CwpRange.FROM -> "fromMonth"; CwpRange.ALL -> "allAvailable"; CwpRange.LATEST -> "latest" }
+        return json("groups" to encode(JSONArray(filters)), "targets" to encode(targets), "aircraftTypes" to encode(JSONArray(customAircraft)),
+            "nightMode" to night, "usesCirium" to (providerAccess(Provider.CIRIUM) != null), "rosterMode" to mode,
+            "rosterStart" to runCatching { java.time.YearMonth.parse(lastRosterMonth()).atDay(1).apple() }.getOrNull())
+    }
+
+    private fun restorePreferences(restored: JSONObject) {
+        fun array(key: String) = runCatching {
+            JSONArray(android.util.Base64.decode(restored.text(key), android.util.Base64.DEFAULT).toString(Charsets.UTF_8))
+        }.getOrNull()
+        val filters = array("groups")?.objects()
+        val targets = array("targets")?.items().orEmpty().chunked(2).mapNotNull { item ->
+            val id = item.firstOrNull() as? String ?: return@mapNotNull null
+            (item.getOrNull(1) as? JSONObject)?.let { id to it }
+        }.toMap()
+        if (filters != null || targets.isNotEmpty()) {
+            val existing = filters ?: groups
+            groups = (existing + presets.filter { it.text("id") in targets }).distinctBy { it.text("id") }.map { item ->
+                val target = targets[item.text("id")]
+                if (target == null) item else item.copy().put("targetFlights", target.opt("flights")).put("targetMinutes", target.opt("minutes"))
+            }
+        }
+        array("aircraftTypes")?.strings()?.let { customAircraft = it }
+        night = restored.optBoolean("nightMode", true)
+        val values = preferences.edit().putBoolean("night", night).putString("groups", JSONArray(groups).toString())
+            .putString("aircraftTypes", JSONArray(customAircraft).toString())
+        when (restored.text("rosterMode")) {
+            "fromMonth" -> values.putString("rosterRange", CwpRange.FROM.name)
+            "allAvailable" -> values.putString("rosterRange", CwpRange.ALL.name)
+            "latest" -> values.putString("rosterRange", CwpRange.LATEST.name)
+        }
+        restored.number("rosterStart")?.instant()?.day()?.let {
+            values.putString("rosterMonth", java.time.YearMonth.from(it).toString())
+        }
+        values.apply()
+    }
+
+    fun cloudRead(version: JSONObject, onResult: (JSONObject) -> Unit) = work("Reading Cloud Backup…") {
+        val key = cloudKey ?: error("Connect Cloud Backup first.")
+        onResult(io { cloud.download(key, version) })
+    }
+
+    fun cloudDisconnect() = save("Disconnect Cloud Backup") {
+        secrets.write("cloud", null)
+        cloudKey = null
+        lastCloudBackup = null
+        cloudConnected = false
+        setAutoCloud(false)
+    }
+
+    fun forgetCwp() = save("Crew Web Portal") {
+        secrets.write("cwp", null)
+        cwpAccount = null
+    }
+
+    private fun rosterWork(
+        title: String,
+        initial: RosterSyncProgress,
+        task: suspend ((RosterSyncProgress) -> Unit) -> Unit
+    ) = work(title, cancellable = true) {
+        val context = currentCoroutineContext()
+        rosterSyncProgress = initial
+        try {
+            task { next ->
+                context.ensureActive()
+                rosterSyncProgress = next.copy(fromPortal = initial.fromPortal)
+            }
+        } finally {
+            rosterSyncProgress = null
+        }
+    }
+
+    fun cwpDownload(username: String, password: String, range: CwpRange, from: LocalDate?, individually: Boolean) =
+        rosterWork("Downloading roster…", RosterSyncProgress.Connecting) { progress ->
+            check(canSyncRoster) { "Complete career progression before syncing." }
+            val saved = loadSecret("cwp")
+            val account = username.trim().ifBlank { saved?.text("username").orEmpty() }
+            val pass = password.ifBlank { saved?.takeIf { it.text("username") == account }?.text("password").orEmpty() }
+            require(account.isNotBlank() && pass.isNotEmpty()) { "Enter your CWP staff number and password." }
+            try {
+                val review = io {
+                    val roster = cwp.download(account, pass, range, from, individually, profile, entries, progress)
+                    progress(RosterSyncProgress.Matching)
+                    registrationReview(roster, entries)
+                }
+                secrets.write("cwp", json("username" to account, "password" to pass))
+                cwpAccount = account
+                importReview = review
+            } catch (pending: CwpRevisionRequired) {
+                secrets.write("cwp", json("username" to account, "password" to pass))
+                cwpAccount = account
+                revision = pending.revision
+            }
+        }
+
+    fun clearRevision() { revision = null }
+
+    fun readRosterPdf(read: () -> ByteArray) = rosterWork(
+        "Reading roster PDF…", RosterSyncProgress.Importing.copy(fromPortal = false)
+    ) { progress ->
+        check(canSyncRoster) { "Complete career progression before syncing." }
+        importReview = io {
+            val roster = cwp.readPdf(read(), profile, entries)
+            progress(RosterSyncProgress.Matching)
+            registrationReview(roster, entries)
+        }
+    }
+
+    fun saveImport(review: ImportReview, selected: Set<String>, onDone: () -> Unit) = save("Import logbook") {
+        val imported = review.entries.filter { it.key in selected }
+        val existing = entries.associateBy(Entry::id)
+        val corrections = review.links.mapNotNull { link -> existing[link.savedID]?.let { applyRosterLink(it, link.source, regoLookup::airport) } }
+        val next = editBook(editBook(book, imported, updateExisting = false), corrections, updateExisting = true)
+        if (review.days.isNotEmpty()) {
+            val merged = mergeRosterDays(book.objectValue("roster").list("days"), review.days)
+            next.put("roster", json("days" to JSONArray(merged)))
+        }
+        review.opening?.let { next.put("openingBalance", mergeOpeningBalances(book.optJSONObject("openingBalance"), it)) }
+        commit(next)
+        importReview = null
+        toast = "${imported.size} entr${if (imported.size == 1) "y" else "ies"} saved"
+        onDone()
+    }
+
+    fun providerAccess(provider: Provider): ProviderAccess? =
+        loadSecret("provider-" + provider.name)?.let { ProviderAccess(it.text("key"), it.text("id")) }
+
+    fun saveProviderAccess(provider: Provider, access: ProviderAccess?) = save(provider.title) {
+        if (access != null) require(access.key.isNotBlank() && access.key.length <= 4096 && access.appId.length <= 400) {
+            "Enter valid provider credentials."
+        }
+        secrets.write("provider-" + provider.name, access?.let { json("key" to it.key, "id" to it.appId) })
+    }
+
+    private fun readArchiveBytes(): ByteArray? = try {
+        archiveFile.openRead().use { it.readBounded(64_000_000) }
+    } catch (_: java.io.FileNotFoundException) {
+        null
+    }
+
+    fun registrationArchive(): List<Movement> = readArchiveBytes()?.let(::readMovements).orEmpty()
+
+    fun addRegistrationArchive(incoming: List<Movement>): List<Movement> {
+        val unique = (registrationArchive() + incoming).distinct()
+        val payload = json("format" to "jlog-adsb-archive-v2", "flights" to JSONArray(unique.map { item ->
+            json("flight_id" to digest("${item.number}/${item.registration}/${item.departure}/${item.origin}/${item.destination}".toByteArray()).hex(),
+                "callsign" to item.number, "registration" to item.registration, "start_ts" to item.departure.toString(),
+                "end_ts" to item.arrival?.toString(), "start_airport_ident" to item.origin.takeIf(String::isNotBlank),
+                "end_airport_ident" to item.destination.takeIf(String::isNotBlank), "is_movement_report" to item.origin.isNotBlank(),
+                "requires_arrival_match" to item.requiresArrival, "start_point" to item.from?.let { json("coordinates" to JSONArray(it.coordinates)) },
+                "end_point" to item.to?.let { json("coordinates" to JSONArray(it.coordinates)) })
+        })).toString().toByteArray()
+        require(payload.size <= 64_000_000) { "The combined registration archive exceeds 64 MB." }
+        writeAtomic(archiveFile, payload)
+        return unique
+    }
+
+    private fun writeAtomic(file: android.util.AtomicFile, bytes: ByteArray) {
+        val output = file.startWrite()
+        try {
+            output.write(bytes)
+            file.finishWrite(output)
+        } catch (error: Exception) {
+            file.failWrite(output)
+            throw error
+        }
+    }
+
+    private fun registrationReview(review: ImportReview, existing: List<Entry>): ImportReview {
+        val archive = registrationArchive()
+        val matches = regoLookup.historical(existing + review.entries, archive, review.entries).associateBy(Entry::id)
+        return reconcileRosterImports(review.copy(entries = review.entries.map { matches[it.id] ?: it }), existing, regoLookup::airport)
+    }
+
+    fun hasFlightAwareKey() = loadSecret("flightaware") != null
+
+    fun flightAwareKey() = loadSecret("flightaware")?.text("key") ?: error("Save a FlightAware key first.")
+
+    fun saveFlightAwareKey(key: String) = save("FlightAware AeroAPI") {
+        require(key.isNotBlank() && key.length <= 400) { "Enter a valid AeroAPI key." }
+        secrets.write("flightaware", json("key" to key.trim()))
+    }
+
+    fun saveRegistrations(matches: List<Entry>) = save("Save registration matches") {
+        val byID = matches.associateBy(Entry::id)
+        val current = entries.filter { it.registration.isBlank() && it.id in byID }.map {
+            setRegistration(it, byID.getValue(it.id).registration)
+        }
+        commit(editBook(book, current, updateExisting = true))
+        toast = "${current.size} registrations saved"
+    }
+
+    fun replaceWithEmpty() = save("Reset logbook") {
+        commit(emptyBook(), restore = true)
+        secrets.clear()
+        archiveFile.delete()
+        recoveryFile.delete()
+        preferences.edit().clear().apply()
+        credential = null
+        cloudKey = null
+        webEnabled = false
+        pairedIPad = false
+        cloudConnected = false
+        automaticSync = false
+        automaticCloud = false
+        shareReports = false
+        night = true
+        groups = emptyList()
+        customAircraft = emptyList()
+        lastSharedReport = null
+        lastCloudBackup = null
+        pair = null
+        cwpAccount = null
+        signInCode = null
+        pendingSync = null
+        lastSync = null
+        toast = "Logbook reset"
+    }
+}
+
+private fun UUIDCheck(value: String) = runCatching { java.util.UUID.fromString(value) }.isSuccess
