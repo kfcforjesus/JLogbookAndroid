@@ -212,13 +212,22 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     }
 
     fun saveEntry(entry: Entry, onDone: () -> Unit) = save("Save entry") {
-        commit(editBook(book, listOf(entry), updateExisting = true))
+        require(entry.simulator || entry.id !in book.deletedFlightIDs()) { "This flight was deleted on another device." }
+        commit(editBook(book, listOf(entry), updateExisting = true, userEdited = true))
         toast = if (entry.simulator) "Simulator session saved" else "Flight saved"
         onDone()
     }
 
+    fun deleteFlight(entry: Entry, onDone: () -> Unit) = save("Delete flight") {
+        require(!entry.simulator)
+        val deleted = book.deletedFlightIDs() + entry.id + listOf(entry.details.text("cwpSourceFlightID")).filter(String::isNotBlank)
+        commit(book.copy().put("deletedFlightIDs", JSONArray(deleted.sorted())))
+        toast = "Flight deleted"
+        onDone()
+    }
+
     fun restoreEntry(entry: Entry, old: JSONObject, onDone: () -> Unit) = save("Restore entry") {
-        commit(editBook(book, listOf(Entry(entry.simulator, old)), updateExisting = true))
+        commit(editBook(book, listOf(Entry(entry.simulator, old)), updateExisting = true, userEdited = true))
         toast = "Earlier entry restored"
         onDone()
     }
@@ -238,6 +247,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
             require(merged.conflicts.isEmpty()) { "This backup contains a different version of an entry. Review the logbook before restoring." }
             val result = local.copy()
             recordKeys.forEach { result.put(it, merged.book.getJSONArray(it)) }
+            merged.book.optJSONArray("deletedFlightIDs")?.let { result.put("deletedFlightIDs", it) }
             if (result.isNull("profile")) restored.optJSONObject("profile")?.let { result.put("profile", it) }
             restored.optJSONObject("openingBalance")?.let { result.put("openingBalance", mergeOpeningBalances(result.optJSONObject("openingBalance"), it)) }
             listOf("registrationMatches", "mainPortRegistrationMatches", "crewRoleOverrides").forEach { key ->
@@ -853,7 +863,10 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     private fun registrationReview(review: ImportReview, existing: List<Entry>): ImportReview {
         val archive = registrationArchive()
         val matches = regoLookup.historical(existing + review.entries, archive, review.entries).associateBy(Entry::id)
-        return reconcileRosterImports(review.copy(entries = review.entries.map { matches[it.id] ?: it }), existing, regoLookup::airport)
+        val deleted = book.deletedFlightIDs()
+        val previous = existing + effectiveEntries(book, includeDeleted = true).filter { !it.simulator && it.id in deleted }
+        return reconcileRosterImports(review.copy(entries = review.entries.filterNot { !it.simulator && it.id in deleted }
+            .map { matches[it.id] ?: it }), previous, regoLookup::airport)
     }
 
     fun hasFlightAwareKey() = loadSecret("flightaware") != null

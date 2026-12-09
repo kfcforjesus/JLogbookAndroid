@@ -161,7 +161,10 @@ import java.util.Locale
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Glyph(if (entry.simulator) "sim" else "plane", tint, Modifier.size(18.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Txt(entry.title, 15, bold = true, lines = 1)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Txt(entry.title, 15, bold = true, lines = 1)
+                if (entry.edited) Txt("Edited", 10, color = p.faint)
+            }
             Txt(listOf(if (entry.simulator) entry.raw.text("location") else entry.route, entry.type).filter { it.isNotBlank() }.joinToString(" · "),
                 12, color = p.muted, lines = 2)
             Txt(entry.date?.label()?.plus(" UTC") ?: "No date", 11, color = p.faint)
@@ -182,6 +185,12 @@ import java.util.Locale
                 open(Screen(if (actual.simulator) "sim" else "flight", actual))
             }
         } }) {
+        if (actual.edited) Txt("Edited", 12, color = p.muted)
+        if (!actual.simulator && !provisional && state.entries.any { other ->
+            !other.simulator && other.id != actual.id && blockIntervalsOverlap(actual, other)
+        }) {
+            Txt("Overlaps another flight", 13, color = p.warning)
+        }
         if (actual.review || provisional) {
             Txt(if (provisional) "Upcoming roster flight" else "Needs review", 14, bold = true, color = p.warning)
         }
@@ -240,6 +249,13 @@ import java.util.Locale
             actual.details.optJSONArray("approachProcedures")?.strings()?.takeIf { it.isNotEmpty() }?.let { ValueRow("Approaches", it.joinToString(", ")) }
         }
         if (actual.details.text("remarks").isNotEmpty()) Panel { PanelTitle("Remarks", "book"); Txt(actual.details.text("remarks")) }
+        if (!provisional && !actual.simulator) {
+            ButtonTile("Delete Flight", foreground = p.red, primary = false) {
+                state.message = Message("Delete this flight?",
+                    "This removes it from your logbook, linked devices and Web Access. Later syncs will keep it deleted.",
+                    "plane", "Delete Flight", "Cancel", { state.deleteFlight(actual, close) }, true)
+            }
+        }
         if (!provisional) Panel {
             PanelTitle("Entry history", "clock")
             actual.raw.number("recordedAt")?.instant()?.let { ValueRow("Recorded (UTC)", "${it.day().label()} ${it.clock()}") }

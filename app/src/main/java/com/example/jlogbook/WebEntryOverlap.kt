@@ -8,6 +8,7 @@ import java.time.ZoneOffset
 private sealed interface SyncEvidence {
     data class Roster(val id: String) : SyncEvidence
     data class TimedFlight(val route: List<String>, val off: Long, val on: Long) : SyncEvidence
+    data class OverlappingFlight(val route: List<String>, val day: LocalDate) : SyncEvidence
     data class DatedFlight(val route: List<String>, val day: LocalDate, val number: String, val minutes: Int) : SyncEvidence
     data class TimedSimulator(val start: Long, val type: String, val minutes: Int) : SyncEvidence
 }
@@ -51,6 +52,8 @@ private fun Entry.syncEvidence(airport: (String) -> String): Set<SyncEvidence> =
     val arrival = on
     if (start != null && arrival != null) {
         add(SyncEvidence.TimedFlight(route, Math.floorDiv(start.epochSecond, 60L), Math.floorDiv(arrival.epochSecond, 60L)))
+        add(SyncEvidence.OverlappingFlight(route, start.minusSeconds(1200).day()))
+        add(SyncEvidence.OverlappingFlight(route, start.plusSeconds(1200).day()))
     }
     val number = syncNumber(number)
     if (number.isNotEmpty()) {
@@ -72,17 +75,20 @@ internal fun webEntryAliases(
     val targets = mutableMapOf<String, MutableSet<String>>()
     val sources = mutableMapOf<String, MutableSet<String>>()
     for ((evidence, candidates) in index(local)) {
-        val lhs = candidates.singleOrNull() ?: continue
-        val rhs = remoteIndex[evidence]?.singleOrNull() ?: continue
-        if (lhs.id in remoteIDs || rhs.id in localIDs) continue
-        if (evidence is SyncEvidence.DatedFlight && lhs.off != null && rhs.off != null) continue
-        if (evidence is SyncEvidence.TimedFlight) {
-            val number = syncNumber(lhs.number)
-            val other = syncNumber(rhs.number)
-            if (number.isNotEmpty() && other.isNotEmpty() && number != other) continue
+        val matches = remoteIndex[evidence] ?: continue
+        if (evidence !is SyncEvidence.OverlappingFlight && (candidates.size != 1 || matches.size != 1)) continue
+        for (lhs in candidates) for (rhs in matches) {
+            if (lhs.id in remoteIDs || rhs.id in localIDs) continue
+            if (evidence is SyncEvidence.DatedFlight && lhs.off != null && rhs.off != null) continue
+            if (evidence is SyncEvidence.TimedFlight || evidence is SyncEvidence.OverlappingFlight) {
+                val number = syncNumber(lhs.number)
+                val other = syncNumber(rhs.number)
+                if (number.isNotEmpty() && other.isNotEmpty() && number != other) continue
+                if (evidence is SyncEvidence.OverlappingFlight && !nearbyFlightBlocks(lhs, rhs)) continue
+            }
+            targets.getOrPut(lhs.id) { mutableSetOf() } += rhs.id
+            sources.getOrPut(rhs.id) { mutableSetOf() } += lhs.id
         }
-        targets.getOrPut(lhs.id) { mutableSetOf() } += rhs.id
-        sources.getOrPut(rhs.id) { mutableSetOf() } += lhs.id
     }
     return targets.mapNotNull { (source, matches) ->
         val target = matches.singleOrNull()?.takeIf { sources[it]?.size == 1 } ?: return@mapNotNull null
@@ -120,4 +126,23 @@ internal fun sameWebEntry(left: JSONObject, right: JSONObject): Boolean {
         }
     }
     return comparable(left).same(comparable(right))
+}
+
+internal fun blockIntervalsOverlap(first: Entry, second: Entry): Boolean {
+    val off = first.off ?: return false
+    val on = first.on ?: return false
+    val otherOff = second.off ?: return false
+    val otherOn = second.on ?: return false
+    return maxOf(off, otherOff) < minOf(on, otherOn)
+}
+
+internal fun nearbyFlightBlocks(first: Entry, second: Entry): Boolean {
+    val off = first.off?.epochSecond ?: return false
+    val on = first.on?.epochSecond ?: return false
+    val otherOff = second.off?.epochSecond ?: return false
+    val otherOn = second.on?.epochSecond ?: return false
+    val shortest = minOf(on - off, otherOn - otherOff)
+    val overlap = minOf(on, otherOn) - maxOf(off, otherOff)
+    return shortest > 0 && overlap >= shortest * 0.75 &&
+        kotlin.math.abs(off - otherOff) <= 1200 && kotlin.math.abs(on - otherOn) <= 1200
 }

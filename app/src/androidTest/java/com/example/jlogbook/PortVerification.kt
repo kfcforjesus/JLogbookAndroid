@@ -69,6 +69,41 @@ class PortVerification {
         assertEquals("VH-ABC", effectiveEntries(resolved.book).single { it.id == matched.text("id") }.registration)
     }
 
+    @Test fun flightEditAndDeletionSurviveOlderCopiesAndShiftedClocks() {
+        val start = LocalDate.of(2025, 9, 13).apple()
+        fun timedSector(offset: Long) = sample().raw.apply {
+            remove("loggedBlock")
+            put("offBlock", start + offset)
+            put("onBlock", start + offset + 6000)
+        }
+        val original = timedSector(0)
+        val id = original.text("id")
+        val book = emptyBook().put("flights", JSONArray(listOf(original)))
+        val manual = original.copy().put("registration", "VH-XYZ").put("onBlock", start + 6300)
+        val edited = editBook(book, listOf(Entry(false, manual)), updateExisting = true, userEdited = true)
+        val roster = original.copy().put("registration", "VH-OLD")
+        assertTrue(editBook(edited, listOf(Entry(false, roster)), updateExisting = true).same(edited))
+
+        val stale = editBook(book, listOf(Entry(false, roster)), updateExisting = true)
+        val saved = reconcileWebRecords(stale, edited)
+        assertTrue(saved.conflicts.isEmpty())
+        val entry = effectiveEntries(saved.book).single()
+        assertEquals("VH-XYZ", entry.registration)
+        assertEquals(105, entry.block)
+        assertTrue(entry.edited)
+
+        val deleted = saved.book.copy().put("deletedFlightIDs", JSONArray(listOf(id)))
+        val overlapping = timedSector(360)
+        val linkedCopy = emptyBook(book.text("identifier")).put("flights", JSONArray(listOf(overlapping)))
+        for ((local, remote) in listOf(deleted to linkedCopy, linkedCopy to deleted)) {
+            val merged = reconcileWebRecords(local, remote)
+            assertTrue(merged.conflicts.isEmpty())
+            assertTrue(effectiveEntries(merged.book).isEmpty())
+            assertTrue(merged.book.deletedFlightIDs().isNotEmpty())
+        }
+        assertTrue(effectiveEntries(editBook(deleted, listOf(Entry(false, original)), true)).isEmpty())
+    }
+
     @Test fun callsignAircraftHistoryUsesLatestTypeOnTheFlightDate() {
         val early = sample("JQ526H")
         val later = early.copy(raw = early.raw.copy().put("aircraftType", "A321 NEO")

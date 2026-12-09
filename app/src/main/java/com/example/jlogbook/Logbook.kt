@@ -125,6 +125,7 @@ internal data class Entry(val simulator: Boolean, val raw: JSONObject, val histo
     val pic get() = details.text("picName")
     val copilot get() = details.text("copilotName")
     val engine get() = details.text("engineClass")
+    val edited get() = !simulator && history.any(JSONObject::isManualFlightEdit)
     val review get() = if (simulator) id.startsWith("simulator-import/") &&
         (type.isBlank() || activity.isBlank() || conditions.isBlank() || allocations.isEmpty() && instructor == 0 && examiner == 0)
         else raw.optBoolean("reviewPending") || raw.optJSONObject("details") == null
@@ -132,12 +133,20 @@ internal data class Entry(val simulator: Boolean, val raw: JSONObject, val histo
         .joinToString(" ")
 }
 
-internal fun effectiveEntries(book: JSONObject): List<Entry> = listOf(false, true).flatMap { sim ->
+internal fun JSONObject.deletedFlightIDs(): Set<String> =
+    optJSONArray("deletedFlightIDs")?.strings().orEmpty().toSet()
+
+internal fun JSONObject.isManualFlightEdit(): Boolean = optBoolean("userEdited", isNull("reason") ||
+    text("reason") in setOf("Edited in JLogbook Web.", "Restored an earlier version in JLogbook Web."))
+
+internal fun effectiveEntries(book: JSONObject, includeDeleted: Boolean = false): List<Entry> = listOf(false, true).flatMap { sim ->
     val kind = if (sim) "simulator" else "flight"
     val histories = book.list(kind + "Corrections").groupBy { it.objectValue("replacement").text("id") }
-    book.list(if (sim) "simulatorFlights" else "flights").map { original ->
+    val deleted = if (sim || includeDeleted) emptySet() else book.deletedFlightIDs()
+    book.list(if (sim) "simulatorFlights" else "flights").filter { it.text("id") !in deleted }.map { original ->
         val history = histories[original.text("id")].orEmpty()
-        Entry(sim, history.lastOrNull()?.getJSONObject("replacement") ?: original, history)
+        val current = if (sim) history.lastOrNull() else history.lastOrNull { it.isManualFlightEdit() } ?: history.lastOrNull()
+        Entry(sim, current?.getJSONObject("replacement") ?: original, history)
     }
 }.sortedWith(compareByDescending<Entry> { it.off ?: it.date?.atStartOfDay()?.toInstant(UTC) }.thenBy { it.id })
 
@@ -148,6 +157,10 @@ internal fun emptyBook(identifier: String = uuid()) = json("identifier" to ident
 internal fun validateBook(book: JSONObject, requireCollections: Boolean = true) {
     require(book.text("identifier").let { it.isBlank() && !requireCollections || runCatching { UUID.fromString(it) }.isSuccess }) {
         "The logbook identifier is invalid."
+    }
+    book.optJSONArray("deletedFlightIDs")?.let { ids ->
+        require(ids.length() <= 100000 && ids.strings().size == ids.length() &&
+            ids.strings().all { it.isNotBlank() && it.toByteArray().size <= 1024 }) { "Invalid deleted flight identity." }
     }
     for ((originals, history) in listOf("flights" to "flightCorrections", "simulatorFlights" to "simulatorCorrections")) {
         val entries = book.list(originals)
@@ -167,6 +180,7 @@ internal fun validateBook(book: JSONObject, requireCollections: Boolean = true) 
 internal fun snapshot(book: JSONObject) = json("identifier" to book.text("identifier")).apply {
     recordKeys.forEach { put(it, book.getJSONArray(it)) }
     book.optJSONObject("openingBalance")?.let { put("openingBalance", it) }
+    book.optJSONArray("deletedFlightIDs")?.let { put("deletedFlightIDs", it) }
 }
 
 internal fun applyWebRecords(
@@ -174,6 +188,8 @@ internal fun applyWebRecords(
 ) = local.copy().apply {
     recordKeys.forEach { put(it, records.getJSONArray(it)) }
     records.optJSONObject("openingBalance")?.let { put("openingBalance", it) }
+    val deleted = local.deletedFlightIDs() + records.deletedFlightIDs()
+    if (deleted.isNotEmpty()) put("deletedFlightIDs", JSONArray(deleted.sorted()))
     if (flightAliases.isNotEmpty()) {
         val literalIDs = optJSONArray("literalRegistrationIDs")?.strings().orEmpty().toMutableSet()
         val registrationMatches = optJSONObject("registrationMatches")
@@ -203,13 +219,19 @@ internal fun reconcileWebRecords(
     val incoming = remote.optJSONObject("openingBalance")
     val opening = if (incoming != null) mergeOpeningBalances(saved, incoming) else saved
     val (aligned, aliases) = reidentifyWebEntries(local, remote, airport)
-    val result = reconcile(aligned, remote, choices, sameOriginal = ::sameWebEntry)
+    val deleted = local.deletedFlightIDs() + remote.deletedFlightIDs()
+    val combined = deleted + deleted.mapNotNull(aliases::get)
+    if (combined.isNotEmpty()) aligned.put("deletedFlightIDs", JSONArray(combined.sorted()))
+    val result = reconcile(aligned, remote, choices, sameOriginal = ::sameWebEntry, protectManual = true)
     if (opening != null) result.book.put("openingBalance", opening)
     return result.copy(flightAliases = aliases)
 }
-internal fun correction(entry: JSONObject, reason: String? = null) = json(
+internal fun correction(entry: JSONObject, reason: String? = null, userEdited: Boolean? = null) = json(
     "id" to uuid(), "replacement" to entry, "recordedAt" to Instant.now().apple()
-).apply { if (reason != null) put("reason", reason) }
+).apply {
+    if (reason != null) put("reason", reason)
+    if (userEdited != null) put("userEdited", userEdited)
+}
 
 internal data class EntryConflict(val local: Entry, val remote: Entry) {
     val key get() = local.key
@@ -220,7 +242,8 @@ internal data class Reconciliation(
 
 internal fun reconcile(
     local: JSONObject, remote: JSONObject, choices: Map<String, Boolean> = emptyMap(),
-    sameOriginal: (JSONObject, JSONObject) -> Boolean = { left, right -> left.same(right) }
+    sameOriginal: (JSONObject, JSONObject) -> Boolean = { left, right -> left.same(right) },
+    protectManual: Boolean = false
 ): Reconciliation {
     validateBook(local)
     validateBook(remote)
@@ -229,6 +252,8 @@ internal fun reconcile(
     }
     val result = emptyBook(local.text("identifier"))
     val conflicts = mutableListOf<EntryConflict>()
+    val deleted = local.deletedFlightIDs() + remote.deletedFlightIDs()
+    if (deleted.isNotEmpty()) result.put("deletedFlightIDs", JSONArray(deleted.sorted()))
     listOf(false, true).forEach { simulator ->
         val collection = if (simulator) "simulatorFlights" else "flights"
         val corrections = if (simulator) "simulatorCorrections" else "flightCorrections"
@@ -249,17 +274,33 @@ internal fun reconcile(
             }
             val lById = l.associateBy { it.text("id").lowercase() }
             val rIds = r.map { it.text("id").lowercase() }.toSet()
-            require(r.all { revision -> lById[revision.text("id").lowercase()]?.same(revision) != false }) {
+            require(r.all { revision ->
+                val prior = lById[revision.text("id").lowercase()] ?: return@all true
+                prior.same(revision) || (!prior.has("userEdited") || !revision.has("userEdited")) &&
+                    prior.copy().apply { remove("userEdited") }.same(revision.copy().apply { remove("userEdited") })
+            }) {
                 "Two corrections share an ID and have different contents."
+            }
+            if (!simulator && id in deleted) {
+                versions += r + l.filterNot { it.text("id").lowercase() in rIds }
+                continue
             }
             val sameRecord = sameOriginal(localOriginal, original)
             if (sameRecord && (lById.keys.containsAll(rIds) || rIds.containsAll(lById.keys))) {
                 versions += if (l.size > r.size) l else r
                 continue
             }
-            val conflict = EntryConflict(Entry(simulator, l.lastOrNull()?.getJSONObject("replacement") ?: localOriginal, l),
-                Entry(simulator, r.lastOrNull()?.getJSONObject("replacement") ?: original, r))
-            val keepLocal = choices[conflict.key]
+            val leftEdit = if (protectManual && !simulator) l.lastOrNull { it.isManualFlightEdit() } else null
+            val rightEdit = if (protectManual && !simulator) r.lastOrNull { it.isManualFlightEdit() } else null
+            val leftCurrent = (leftEdit ?: l.lastOrNull())?.getJSONObject("replacement") ?: localOriginal
+            val rightCurrent = (rightEdit ?: r.lastOrNull())?.getJSONObject("replacement") ?: original
+            val conflict = EntryConflict(Entry(simulator, leftCurrent, l), Entry(simulator, rightCurrent, r))
+            val keepLocal = choices[conflict.key] ?: when {
+                leftEdit != null && rightEdit == null -> true
+                rightEdit != null && leftEdit == null -> false
+                protectManual && sameOriginal(leftCurrent, rightCurrent) -> false
+                else -> null
+            }
             if (keepLocal == null) {
                 conflicts += conflict
                 versions += r
@@ -272,7 +313,8 @@ internal fun reconcile(
                 r.filter { it.text("id").lowercase() !in lById }).sortedWith(
                 compareBy<JSONObject> { it.number("recordedAt") }.thenBy { it.text("id") }
             )
-            versions += correction(if (keepLocal) conflict.local.raw else conflict.remote.raw, "Resolved web sync conflict.")
+            versions += correction(if (keepLocal) conflict.local.raw else conflict.remote.raw, "Resolved web sync conflict.",
+                !simulator && (leftEdit != null || rightEdit != null || conflict.key in choices))
         }
         result.put(collection, JSONArray(originals))
         result.put(corrections, JSONArray(versions))
@@ -326,17 +368,30 @@ internal fun validatedBackup(document: JSONObject): JSONObject {
     }
 }
 
-internal fun editBook(book: JSONObject, entries: List<Entry>, updateExisting: Boolean): JSONObject {
+internal fun editBook(book: JSONObject, entries: List<Entry>, updateExisting: Boolean, userEdited: Boolean = false): JSONObject {
     val updated = book.copy()
     entries.groupBy { it.simulator }.forEach { (simulator, items) ->
         val originals = updated.getJSONArray(if (simulator) "simulatorFlights" else "flights")
         val versions = updated.getJSONArray(if (simulator) "simulatorCorrections" else "flightCorrections")
         val known = originals.objects().map { it.text("id") }.toMutableSet()
-        val latest = versions.objects().associate { it.objectValue("replacement").let { item -> item.text("id") to item } }
-        val previous = originals.objects().associateBy { it.text("id") }
-        items.forEach { entry ->
-            if (known.add(entry.id)) originals.put(entry.raw)
-            else if (updateExisting && !(latest[entry.id] ?: previous[entry.id]).same(entry.raw)) versions.put(correction(entry.raw))
+        val correctionsByEntry = versions.objects().groupBy { it.objectValue("replacement").text("id") }
+        val latest = correctionsByEntry.mapValues { (_, history) ->
+            val current = if (simulator) history.last() else history.lastOrNull { it.isManualFlightEdit() } ?: history.last()
+            current.objectValue("replacement")
+        }
+        val previous = originals.objects().associateBy { it.text("id") }.toMutableMap()
+        val deleted = if (simulator) emptySet() else book.deletedFlightIDs()
+        val protected = if (simulator || userEdited) emptySet() else versions.objects().filter { it.isManualFlightEdit() }
+            .map { it.objectValue("replacement").text("id") }.toSet()
+        items.filterNot { it.id in deleted || it.id in protected }.forEach { entry ->
+            if (known.add(entry.id)) {
+                originals.put(entry.raw)
+                previous[entry.id] = entry.raw
+            } else if (updateExisting) {
+                val current = latest[entry.id] ?: previous.getValue(entry.id)
+                val unchanged = if (userEdited) sameWebEntry(current, entry.raw) else current.same(entry.raw)
+                if (!unchanged) versions.put(correction(entry.raw, userEdited = userEdited))
+            }
         }
     }
     return updated

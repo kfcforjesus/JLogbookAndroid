@@ -39,7 +39,8 @@ private fun rosterMatchScore(source: Entry, saved: Entry, airport: (String) -> S
     val prior = saved.details.text("cwpSourceFlightID")
     if (prior.isNotBlank()) return if (source.id == prior) 99 else null
 
-    if (saved.block <= 0 || saved.segments.size != 1 || abs(saved.block - source.block) > 12) return null
+    if (saved.block <= 0 || saved.segments.size != 1 ||
+        (abs(saved.block - source.block) > 12 && !nearbyFlightBlocks(source, saved))) return null
     val sameNumber = flightNumber(source.number) == flightNumber(saved.number)
     if (saved.number.isNotBlank() && !sameNumber) return null
     if (airport(saved.origin) != airport(source.origin) || airport(saved.destination) != airport(source.destination)) return null
@@ -49,7 +50,7 @@ private fun rosterMatchScore(source: Entry, saved: Entry, airport: (String) -> S
         val off = source.off ?: return null
         val on = source.on ?: return null
         val distance = maxOf(abs(oldOff.epochSecond - off.epochSecond), abs(oldOn.epochSecond - on.epochSecond))
-        if (distance > 10 * 60) return null
+        if (distance > 10 * 60 && !(sameNumber && nearbyFlightBlocks(source, saved))) return null
         return (if (sameNumber) 80 else 50) - (distance / 60).toInt()
     }
     val printedDay = source.id.substringBefore('|').toLongOrNull()?.let { runCatching { LocalDate.ofEpochDay(it) }.getOrNull() }
