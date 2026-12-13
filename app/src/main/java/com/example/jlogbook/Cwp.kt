@@ -254,7 +254,11 @@ internal class CwpService(private val context: Context, private val transport: T
             val responsePdf = session.report(cwpOrigin + pdf + "?apage=roster&rosttype=detailed&sysemp=$employee&ts=" + stamp(),
                 limit = 10_000_000, expectsPdf = true)
             progress(RosterSyncProgress.Importing)
-            return readPdf(responsePdf.bytes, profile, recorded)
+            val review = readPdf(responsePdf.bytes, profile, recorded)
+            if (range != CwpRange.FROM || from == null) return review
+            return review.copy(entries = review.entries.filter { it.date?.let { day -> day >= from } == true },
+                days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day >= from } == true },
+                coveredRosterDates = review.coveredRosterDates.filterTo(mutableSetOf()) { it >= from })
         }
         val eligible = when (range) {
             CwpRange.LATEST -> periods.takeLast(1)
@@ -282,10 +286,12 @@ internal class CwpService(private val context: Context, private val transport: T
                 throw CwpError("The combined report omitted roster periods. Try downloading individual periods.")
             }
             result += review.copy(entries = review.entries.filter { it.date?.let { day -> day in start.minusDays(1)..last.plusDays(1) } == true },
-                days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day in start..last } == true })
+                days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day in start..last } == true },
+                coveredRosterDates = review.coveredRosterDates.filterTo(mutableSetOf()) { it in start..last })
         }
         return ImportReview(result.flatMap { it.entries }.distinctBy { it.key }, result.flatMap { it.warnings },
-            result.sumOf { it.duplicates }, result.flatMap { it.days }.distinctBy { it.number("date") }, roster = true)
+            result.sumOf { it.duplicates }, result.flatMap { it.days }.distinctBy { it.number("date") }, roster = true,
+            coveredRosterDates = result.flatMap { it.coveredRosterDates }.toSet())
     }
 
     private fun stamp() = "tsRM" + java.time.ZonedDateTime.now(ZoneId.of("Australia/Melbourne"))
@@ -301,31 +307,37 @@ internal class CwpService(private val context: Context, private val transport: T
         val documentLines = pages.flatMap { it.lines.map(PrintedLine::text) }
         val crew = parseCrew(documentLines)
         val now = Instant.now()
-        val fullDate = Regex("\\b[0-3][0-9][A-Z]{3}[0-9]{2}\\b")
-        val dayMarker = Regex("\\b[0-3][0-9](MON|TUE|WED|THU|FRI|SAT|SUN)\\b")
-        val basePattern = Regex("\\b(?:BASE|HOME BASE)\\s*[: ]\\s*([A-Z0-9]{3})\\b")
+        val coveredRosterDates = mutableSetOf<LocalDate>()
+        var periodStart: LocalDate? = null
         var printedDay: LocalDate? = null
+        var inAppendix = false
         var base = ""
-        pages.forEach { page ->
-            val text = page.lines.take(14).joinToString(" ") { it.text }.uppercase(Locale.ROOT)
-            val headerDate = fullDate.findAll(text).mapNotNull { runCatching { LocalDate.parse(it.value, rosterDateFormat) }.getOrNull() }.firstOrNull()
-            if (printedDay == null && headerDate != null) printedDay = headerDate
-            if (headerDate != null && printedDay?.isBefore(headerDate) == true) printedDay = headerDate
-            val baseCode = basePattern.find(text)?.groupValues?.get(1) ?: page.lines.take(8).asSequence()
-                .flatMap { it.spans.asSequence() }.firstOrNull { it.x in 38f..58f && zone(it.text.trim()) != null }?.text?.trim()
-            if (baseCode != null) base = if (baseCode in listOf("SQ1", "SQ2", "SEQ")) "BNE" else baseCode
-            var inCrew = false
-            for (line in page.lines) {
-                val content = line.text.uppercase(Locale.ROOT)
-                if (content.contains("CREW ONBOARD") || content.startsWith("HOTELS")) inCrew = true
-                if (inCrew) continue
-                val marker = dayMarker.find(content)?.value
-                if (marker != null && printedDay != null) {
-                    val expected = DateTimeFormatter.ofPattern("ddEEE", Locale.UK)
-                    val anchor = requireNotNull(printedDay)
-                    val next = (-3L..45L).map(anchor::plusDays).filter { it.format(expected).equals(marker, true) }
-                        .minByOrNull { abs(java.time.temporal.ChronoUnit.DAYS.between(anchor, it)) }
-                    if (next != null) printedDay = next
+        for (page in pages) {
+            // The left header date is when the PDF was printed. The central date is the roster period start.
+            val header = page.lines.filter { it.y < 115f }
+            val pageStart = header.firstNotNullOfOrNull { parseRosterPeriodStart(it.cell(260, 306)) }
+            if (pageStart != null && pageStart != periodStart) {
+                periodStart = pageStart
+                printedDay = null
+                inAppendix = false
+            }
+            val anchor = periodStart ?: continue
+            val grid = page.lines.filter { it.y in 120f..768f }
+            if (grid.any { it.dayMarker != null }) inAppendix = false
+            if (inAppendix) continue
+            val baseCode = header.asSequence().flatMap { it.spans.asSequence() }
+                .firstOrNull { it.x in 38f..58f && (zone(it.text.trim()) != null || it.text.trim() in rosterBaseAliases) }
+                ?.text?.trim()
+            if (baseCode != null) base = if (baseCode in rosterBaseAliases) "BNE" else baseCode
+            for (line in grid) {
+                if (line.isRosterAppendix) {
+                    inAppendix = true
+                    break
+                }
+                line.dayMarker?.let { marker ->
+                    printedDay = resolveRosterDay(marker, printedDay ?: anchor, allowCarryIn = printedDay == null)
+                        ?: throw CwpError("CWP printed a roster date that doesn’t match its period. No roster data was imported.")
+                    coveredRosterDates.add(requireNotNull(printedDay))
                 }
                 val day = printedDay ?: continue
                 val activity = parseLine(line, day, base) ?: continue
@@ -348,9 +360,9 @@ internal class CwpService(private val context: Context, private val transport: T
                 val start = wall(row.day, row.origin, row.departure, row.base)
                 val end = arrival(row.day, row.destination, row.arrival, row.base, start)
                 val checkIn = wall(row.day, row.origin, row.checkIn, row.base)?.let {
-                    if (start != null && it > start) it.minusSeconds(86_400) else it
+                    if (start != null && it > start) wall(row.day.minusDays(1), row.origin, row.checkIn, row.base) else it
                 }
-                val checkOut = arrival(row.day, row.destination, row.checkOut, row.base, end ?: start)
+                val checkOut = arrival(row.day, row.destination, row.checkOut, row.base, end ?: start ?: checkIn, allowEqual = true)
                 val archive = json("code" to row.code, "designator" to row.designator, "origin" to row.origin,
                     "destination" to row.destination, "printedCheckIn" to row.checkIn, "printedCheckOut" to row.checkOut,
                     "printedDeparture" to row.departure, "printedArrival" to row.arrival)
@@ -411,7 +423,7 @@ internal class CwpService(private val context: Context, private val transport: T
                 "hotels" to JSONArray(hotels[day].orEmpty()), "importedAt" to now.apple())
         }
         val warnings = if (omitted > 0) listOf("$omitted completed sectors couldn’t be read from the PDF.") else emptyList()
-        return ImportReview(imported, warnings, duplicates, days, roster = true)
+        return ImportReview(imported, warnings, duplicates, days, roster = true, coveredRosterDates = coveredRosterDates)
     }
 
     private fun zone(airport: String) = zones.text(airport).takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() }
@@ -427,11 +439,12 @@ internal class CwpService(private val context: Context, private val transport: T
         return parsed.plusDays(offset.toLongOrNull() ?: 0).atZone(zone(port) ?: zone(base) ?: return null).toInstant()
     }
 
-    private fun arrival(day: LocalDate, port: String, printed: String, base: String, after: Instant?): Instant? {
-        val instant = wall(day, port, printed, base) ?: return null
-        if (after == null) return instant
-        return (-1L..2L).map { instant.plusSeconds(it * 86400) }
-            .filter { it > after && it.epochSecond - after.epochSecond <= 86400 }.minOrNull()
+    // Resolves the port-local finish time across midnight and allows checkout at the activity's exact end.
+    private fun arrival(day: LocalDate, port: String, printed: String, base: String, after: Instant?,
+                        allowEqual: Boolean = false): Instant? {
+        if (after == null) return wall(day, port, printed, base)
+        return (-1L..2L).asSequence().mapNotNull { wall(day.plusDays(it), port, printed, base) }
+            .firstOrNull { it.epochSecond - after.epochSecond in (if (allowEqual) 0L else 60L) until 86_400L }
     }
 
     private fun extractPages(data: ByteArray): List<PrintedPage> {
@@ -486,10 +499,41 @@ internal class CwpService(private val context: Context, private val transport: T
     }
 }
 
+private val rosterBaseAliases = setOf("SQ1", "SQ2", "SEQ")
+private val rosterDayPattern = Regex("[0-3][0-9](MON|TUE|WED|THU|FRI|SAT|SUN)")
+private val rosterPeriodPattern = Regex("[0-3][0-9][A-Z]{3}[0-9]{2}")
+private val rosterDayFormat = DateTimeFormatter.ofPattern("ddEEE", Locale.UK)
+private val rosterAppendixHeadings = listOf("CREWONBOARD", "HOTELS", "PICKUP", "DAYNOTES")
+
+// Accepts only a complete period date from the roster's central header column.
+private fun parseRosterPeriodStart(value: String): LocalDate? {
+    val date = value.substringBefore('-').replace(" ", "")
+    if (!rosterPeriodPattern.matches(date)) return null
+    return runCatching { LocalDate.parse(date, rosterDateFormat) }.getOrNull()
+        ?.takeIf { it.format(rosterDateFormat).equals(date, ignoreCase = true) }
+}
+
+// Moves through the printed civil dates while permitting carry-in rows at the start of a period.
+private fun resolveRosterDay(marker: String, anchor: LocalDate, allowCarryIn: Boolean): LocalDate? {
+    for (offset in 0L..45L) {
+        val next = anchor.plusDays(offset)
+        if (next.format(rosterDayFormat).equals(marker, ignoreCase = true)) return next
+        if (allowCarryIn && offset in 1L..31L) {
+            val previous = anchor.minusDays(offset)
+            if (previous.format(rosterDayFormat).equals(marker, ignoreCase = true)) return previous
+        }
+    }
+    return null
+}
+
 private data class PrintedPage(val lines: List<PrintedLine>)
 private data class PrintedSpan(val x: Float, val y: Float, val text: String, val width: Float)
 private data class PrintedLine(val spans: List<PrintedSpan>) {
     val text get() = spans.joinToString(" ") { it.text }
+    val y get() = spans.first().y
+    val dayMarker get() = cell(30, 67).replace(" ", "").takeIf(rosterDayPattern::matches)
+    val isRosterAppendix get() = cell(30, 120).replace(" ", "").let { title -> rosterAppendixHeadings.any(title::startsWith) }
+
     fun cell(from: Int, to: Int) = spans.filter { it.x >= from && it.x < to }.joinToString(" ") { it.text }.uppercase(Locale.ROOT)
 }
 private data class PrintedActivity(val day: LocalDate, val base: String, val code: String, val designator: String,
@@ -498,13 +542,10 @@ private data class PrintedActivity(val day: LocalDate, val base: String, val cod
 
 private fun parseLine(line: PrintedLine, day: LocalDate, base: String): PrintedActivity? {
     val token = line.cell(101, 150).replace(" ", "")
-    val ports = Regex("\\b[A-Z]{3}\\b").findAll(line.text.uppercase(Locale.ROOT)).map { it.value }.toList()
     val code = token.takeIf { it.matches(Regex("(?:[A-Z]{2}[0-9]{1,4}[A-Z]?|[A-Z][A-Z0-9/-]{1,11}|-{2,})")) &&
-        it !in listOf("ACTIVITY", "CREW", "ROSTER", "CHECK", "FLIGHT", "ARRIVAL") }
-        ?: Regex("\\bJQ\\s*[0-9]{1,4}[A-Z]?\\b").find(line.text.uppercase(Locale.ROOT))?.value?.replace(" ", "")
-        ?: return null
-    val origin = line.cell(176, 208).takeIf { it.matches(Regex("[A-Z]{3}")) } ?: ports.firstOrNull().orEmpty()
-    val destination = line.cell(244, 278).takeIf { it.matches(Regex("[A-Z]{3}")) } ?: ports.getOrNull(1).orEmpty()
+        it !in listOf("ACTIVITY", "CREW", "ROSTER", "CHECK", "FLIGHT", "ARRIVAL") } ?: return null
+    val origin = line.cell(176, 208).takeIf { it.matches(Regex("[A-Z]{3}")) }.orEmpty()
+    val destination = line.cell(244, 278).takeIf { it.matches(Regex("[A-Z]{3}")) }.orEmpty()
     return PrintedActivity(day, base, code, line.cell(70, 99), line.cell(151, 175), origin, line.cell(208, 243),
         destination, line.cell(278, 307), line.cell(307, 335), line.cell(335, 372))
 }

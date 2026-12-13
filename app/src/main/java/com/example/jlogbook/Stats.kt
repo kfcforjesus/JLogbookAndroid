@@ -1,7 +1,12 @@
 package com.example.jlogbook
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,7 +32,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -38,6 +46,68 @@ import java.time.ZoneOffset.UTC
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+
+@Composable private fun <T> metricResult(vararg inputs: Any?, build: () -> T): T? {
+    val request = remember(*inputs) { Any() }
+    return key(request) { produceState<T?>(null) { value = withContext(Dispatchers.Default) { build() } }.value }
+}
+
+private val LocalMetricPulse = staticCompositionLocalOf<State<Float>?> { null }
+
+@Composable private fun MetricLoading(isLoading: Boolean, content: @Composable () -> Unit) {
+    val alpha = if (isLoading) {
+        val animation = rememberInfiniteTransition(label = "Loading metric values")
+        animation.animateFloat(0.13f, 0.32f, infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "Pulse")
+    } else null
+    CompositionLocalProvider(LocalMetricPulse provides alpha, content = content)
+}
+
+@Composable private fun MetricPlaceholder(modifier: Modifier = Modifier, height: Dp = 12.dp) {
+    val tint = PaletteNow.current.tint
+    val pulse = LocalMetricPulse.current
+    Canvas(modifier.fillMaxWidth().height(height)) {
+        drawRoundRect(tint.copy(alpha = pulse?.value ?: 0.20f),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(minOf(size.height / 2, 6.dp.toPx())))
+    }
+}
+
+@Composable private fun MetricChartPlaceholder(height: Dp = 144.dp) {
+    val heights = listOf(0.28f, 0.48f, 0.37f, 0.59f, 0.46f, 0.69f, 0.56f, 0.82f, 0.72f)
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Row(Modifier.fillMaxWidth().height(height - 20.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.Bottom) {
+            heights.forEach { fraction -> MetricPlaceholder(Modifier.weight(1f), (height - 20.dp) * fraction) }
+        }
+        HorizontalDivider(color = PaletteNow.current.border)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            repeat(4) { MetricPlaceholder(Modifier.width(20.dp), 6.dp) }
+        }
+    }
+}
+
+@Composable private fun MetricBreakdownPlaceholder() {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            MetricPlaceholder(Modifier.width(110.dp))
+            MetricPlaceholder(Modifier.width(48.dp))
+        }
+        MetricPlaceholder(height = 6.dp)
+    }
+}
+
+@Composable private fun MetricValue(label: String, value: String?, inset: Boolean = false) {
+    if (value != null) ValueRow(label, value, inset = inset) else {
+        val p = PaletteNow.current
+        Row(
+            Modifier.fillMaxWidth().then(if (inset) Modifier.background(p.inset, RoundedCornerShape(9.dp)).padding(11.dp)
+                else Modifier.padding(vertical = 4.dp)),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Txt(label, 13, Modifier.weight(1f), color = p.muted)
+            MetricPlaceholder(Modifier.width(54.dp))
+        }
+    }
+}
 
 internal data class Period(val kind: String = "All time", val year: Int = LocalDate.now().year, val month: Int = LocalDate.now().monthValue) {
     fun accepts(day: LocalDate?, today: LocalDate) = when (kind) {
@@ -124,13 +194,13 @@ private fun applies(entry: Entry, group: JSONObject?): Boolean {
         (!group.optBoolean("approachesOnly") || !entry.simulator && entry.details.optBoolean("instrumentApproachConducted"))
 }
 
-private fun compute(state: LogbookState, period: Period, group: JSONObject? = null): Totals {
+private fun compute(entries: List<Entry>, book: JSONObject, period: Period, group: JSONObject? = null): Totals {
     val now = Instant.now()
     val today = now.day()
-    val eligible = state.entries.filter {
+    val eligible = entries.filter {
         period.accepts(it.date, today) && applies(it, group) && (it.on ?: it.off ?: Instant.EPOCH) <= now
     }
-    return Totals(eligible.filterNot { it.simulator }, eligible.filter { it.simulator }, balance(state.book, period, group))
+    return Totals(eligible.filterNot { it.simulator }, eligible.filter { it.simulator }, balance(book, period, group))
 }
 
 @Composable private fun PeriodPicker(period: Period, years: List<Int>, update: (Period) -> Unit) {
@@ -159,7 +229,8 @@ private fun compute(state: LogbookState, period: Period, group: JSONObject? = nu
     var month by rememberSaveable { mutableIntStateOf(LocalDate.now().monthValue) }
     val period = Period(scope, year, month)
     val groups = (state.groups + presets).distinctBy { it.text("id") }.sortedBy { it.text("name") }
-    val totals = remember(state.entries, state.book, period) { compute(state, period) }
+    val entries = state.entries
+    val book = state.book
     val years = remember(state.entries) { (state.entries.mapNotNull { it.date?.year } + LocalDate.now().year).distinct().sortedDescending() }
     Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Segments(tabs, section, { section = it }, listOf("chart", "table", "book", "backup"))
@@ -178,18 +249,21 @@ private fun compute(state: LogbookState, period: Period, group: JSONObject? = nu
             }
         } else {
             PeriodPicker(period, years) { scope = it.kind; year = it.year; month = it.month }
-            FlowPage {
-                when (section) {
-                    "Summary" -> Traditional(totals)
-                    "Experience" -> Experience(totals)
-                    else -> Overview(totals, period.title)
+            val totals = metricResult(entries, book, period) { compute(entries, book, period) }
+            MetricLoading(totals == null) {
+                FlowPage {
+                    when (section) {
+                        "Summary" -> Traditional(totals)
+                        "Experience" -> Experience(totals)
+                        else -> Overview(totals, period.title)
+                    }
                 }
             }
         }
     }
 }
 
-@Composable private fun Overview(totals: Totals, title: String) {
+@Composable private fun Overview(totals: Totals?, title: String) {
     val p = PaletteNow.current
     val shape = RoundedCornerShape(18.dp)
     val gradient = if (p.night) {
@@ -210,27 +284,41 @@ private fun compute(state: LogbookState, period: Period, group: JSONObject? = nu
         Txt(title, 19, bold = true, color = heading)
         HorizontalDivider(color = (if (p.night) Color.White else p.tint).copy(alpha = 0.13f))
         Txt("Block time", 13, color = metric)
-        Txt(hours(totals.block) + " h", 35, bold = true, color = heading)
+        if (totals == null) MetricPlaceholder(Modifier.width(116.dp), 41.dp)
+        else Txt(hours(totals.block) + " h", 35, bold = true, color = heading)
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Txt("Logged day · ${hours(totals.day)} h", 12, Modifier.weight(1f), color = day)
-            Txt("Logged night · ${hours(totals.night)} h", 12, color = night)
+            if (totals == null) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Txt("Logged day", 12, color = day)
+                    MetricPlaceholder(Modifier.width(69.dp))
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Txt("Logged night", 12, color = night)
+                    MetricPlaceholder(Modifier.width(69.dp))
+                }
+            } else {
+                Txt("Logged day · ${hours(totals.day)} h", 12, Modifier.weight(1f), color = day)
+                Txt("Logged night · ${hours(totals.night)} h", 12, color = night)
+            }
         }
-        Meter(if (totals.block == 0) 0f else totals.day.toFloat() / totals.block, if (p.night) Color(0xff66def7) else p.tint)
+        if (totals == null) MetricPlaceholder(height = 6.dp)
+        else Meter(if (totals.block == 0) 0f else totals.day.toFloat() / totals.block, if (p.night) Color(0xff66def7) else p.tint)
     }
     Panel {
         PanelTitle("Flight experience", "plane")
-        ValueRow("Flights", totals.flights.size.toString())
+        MetricValue("Flights", totals?.flights?.size?.toString())
         capacities.forEach { (key, title) ->
-            val amount = totals.credit(key)
-            if (key in listOf("pic", "copilot") || amount > 0) {
-                ValueRow(title, hours(amount) + " h")
-                Meter(amount.toFloat() / totals.block.coerceAtLeast(1))
+            val amount = totals?.credit(key)
+            if (key == "pic" || key == "copilot" || (amount ?: 0) > 0) {
+                MetricValue(title, amount?.let { hours(it) + " h" })
+                if (amount == null) MetricPlaceholder(height = 6.dp)
+                else Meter(amount.toFloat() / (totals?.block ?: 0).coerceAtLeast(1))
             }
         }
     }
 }
 
-@Composable private fun Traditional(totals: Totals) {
+@Composable private fun Traditional(totals: Totals?) {
     val p = PaletteNow.current
     listOf("single" to "Single-engine", "multi" to "Multi-engine").forEach { (engine, label) ->
         Panel {
@@ -244,36 +332,41 @@ private fun compute(state: LogbookState, period: Period, group: JSONObject? = nu
                 .forEach { (role, title) ->
                     Row(Modifier.fillMaxWidth().background(p.inset, RoundedCornerShape(8.dp)).padding(9.dp)) {
                         Txt(title, 14, Modifier.weight(1f), bold = true)
-                        Txt(hours(totals.condition(engine, role, false)), 14, Modifier.width(61.dp))
-                        Txt(hours(totals.condition(engine, role, true)), 14, Modifier.width(61.dp))
+                        if (totals == null) {
+                            MetricPlaceholder(Modifier.width(48.dp).padding(end = 9.dp))
+                            MetricPlaceholder(Modifier.width(48.dp))
+                        } else {
+                            Txt(hours(totals.condition(engine, role, false)), 14, Modifier.width(61.dp))
+                            Txt(hours(totals.condition(engine, role, true)), 14, Modifier.width(61.dp))
+                        }
                     }
                 }
         }
     }
     Panel {
         PanelTitle("Instrument", "filter")
-        ValueRow("In flight", hours(totals.instrument) + " h", inset = true)
-        ValueRow("Simulator", hours(totals.simulatorInstrument) + " h", inset = true)
+        MetricValue("In flight", totals?.instrument?.let { hours(it) + " h" }, inset = true)
+        MetricValue("Simulator", totals?.simulatorInstrument?.let { hours(it) + " h" }, inset = true)
     }
 }
 
-@Composable private fun Experience(totals: Totals) {
+@Composable private fun Experience(totals: Totals?) {
     Panel {
         PanelTitle("Flight experience", "profile")
-        ValueRow("Recorded pilot time", hours(capacities.keys.sumOf(totals::credit)) + " h")
-        ValueRow("Flight time", hours(totals.block) + " h")
-        ValueRow("Cross-country", hours(totals.crossCountry) + " h")
-        ValueRow("Flight time at night", hours(totals.night) + " h")
-        ValueRow("Simulator sessions", totals.simulator.size.toString())
-        ValueRow("Simulator time", hours(totals.simulatorTime) + " h")
+        MetricValue("Recorded pilot time", totals?.let { hours(capacities.keys.sumOf(it::credit)) + " h" })
+        MetricValue("Flight time", totals?.block?.let { hours(it) + " h" })
+        MetricValue("Cross-country", totals?.crossCountry?.let { hours(it) + " h" })
+        MetricValue("Flight time at night", totals?.night?.let { hours(it) + " h" })
+        MetricValue("Simulator sessions", totals?.simulator?.size?.toString())
+        MetricValue("Simulator time", totals?.simulatorTime?.let { hours(it) + " h" })
     }
     capacities.forEach { (key, label) ->
         Panel {
             PanelTitle(label, "profile")
-            ValueRow("Total", hours(totals.credit(key)) + " h")
-            ValueRow("Day", hours((totals.credit(key) - totals.nightTime(key)).coerceAtLeast(0)) + " h")
-            ValueRow("Night", hours(totals.nightTime(key)) + " h")
-            ValueRow("Cross-country", hours(totals.flights.sumOf { it.allocations[key]?.whole("crossCountryMinutes") ?: 0 }) + " h")
+            MetricValue("Total", totals?.credit(key)?.let { hours(it) + " h" })
+            MetricValue("Day", totals?.let { hours((it.credit(key) - it.nightTime(key)).coerceAtLeast(0)) + " h" })
+            MetricValue("Night", totals?.nightTime(key)?.let { hours(it) + " h" })
+            MetricValue("Cross-country", totals?.let { hours(it.flights.sumOf { flight -> flight.allocations[key]?.whole("crossCountryMinutes") ?: 0 }) + " h" })
         }
     }
 }
@@ -311,79 +404,89 @@ private fun compute(state: LogbookState, period: Period, group: JSONObject? = nu
 @Composable internal fun GroupDetail(state: LogbookState, original: JSONObject, open: (Screen) -> Unit, close: () -> Unit) {
     val group = state.groups.firstOrNull { it.text("id") == original.text("id") } ?: original
     val atpl = group.text("id").endsWith("000000000001")
-    val totals = remember(state.entries, state.book, group) { compute(state, Period(), group) }
+    val entries = state.entries
+    val book = state.book
+    val totals = metricResult(entries, book, group) { compute(entries, book, Period(), group) }
     var flightTarget by remember(group) { mutableStateOf(group.number("targetFlights")?.toInt()?.toString().orEmpty()) }
     var timeTarget by remember(group) { mutableStateOf(group.number("targetMinutes")?.toInt()?.let(::hours).orEmpty()) }
     var editing by remember { mutableStateOf(false) }
     val name = group.text("name")
-    SheetPage(name, "filter", close) {
-        if (atpl) Panel {
-            PanelTitle("ATPL(A) experience references", "filter")
-            val pic = totals.credit("pic")
-            val picus = totals.credit("picus")
-            val command = maxOf(picus / 30_000f, minOf((pic + picus) / 15_000f, pic / 4_200f))
-            val pilot = capacities.keys.sumOf(totals::credit)
-            listOf(
-                Triple("Aeronautical experience", pilot, 90_000),
-                Triple("Flight time as pilot", pilot, 84_000),
-                Triple("Cross-country flight", totals.crossCountry, 12_000),
-                Triple("Cross-country as PIC or PICUS", totals.commandCross, 6000),
-                Triple("Night outside dual training", totals.nonDualNight, 6000),
-                Triple("Instrument flight", totals.instrument, 2700),
-                Triple("Combined instrument time", totals.instrument + totals.simulatorInstrument, 4500)
-            ).forEachIndexed { index, (label, value, target) ->
-                Target(label, "${hours(value)} / ${hours(target)} h", value.toFloat() / target)
-                if (index == 1) Target("Command experience", "${hours(pic)} h PIC · ${hours(picus)} h PICUS", command)
+    MetricLoading(totals == null) {
+        SheetPage(name, "filter", close) {
+            if (atpl) Panel {
+                PanelTitle("ATPL(A) experience references", "filter")
+                val pic = totals?.credit("pic") ?: 0
+                val picus = totals?.credit("picus") ?: 0
+                val command = maxOf(picus / 30_000f, minOf((pic + picus) / 15_000f, pic / 4_200f))
+                val pilot = totals?.let { capacities.keys.sumOf(it::credit) }
+                listOf(
+                    Triple("Aeronautical experience", pilot, 90_000),
+                    Triple("Flight time as pilot", pilot, 84_000),
+                    Triple("Cross-country flight", totals?.crossCountry, 12_000),
+                    Triple("Cross-country as PIC or PICUS", totals?.commandCross, 6000),
+                    Triple("Night outside dual training", totals?.nonDualNight, 6000),
+                    Triple("Instrument flight", totals?.instrument, 2700),
+                    Triple("Combined instrument time", totals?.let { it.instrument + it.simulatorInstrument }, 4500)
+                ).forEachIndexed { index, (label, value, target) ->
+                    Target(label, value?.let { "${hours(it)} / ${hours(target)} h" }, value?.let { it.toFloat() / target }, hasTarget = true)
+                    if (index == 1) Target("Command experience", totals?.let { "${hours(pic)} h PIC · ${hours(picus)} h PICUS" }, command, hasTarget = true)
+                }
             }
-        }
-        Panel {
-            PanelTitle("Group targets", "chart")
-            val time = when {
-                group.optBoolean("nightOnly") -> capacities.keys.sumOf(totals::nightTime)
-                group.optBoolean("approachesOnly") -> totals.instrument
-                group.text("capacity").isNotBlank() -> totals.credit(group.text("capacity"))
-                else -> totals.block
-            }
-            Target("Flights", "${totals.flights.size}" + (group.number("targetFlights")?.let { " / ${it.toInt()}" } ?: ""),
-                group.number("targetFlights")?.takeIf { it > 0 }?.let { (totals.flights.size / it).toFloat() })
-            Target("Time", "${hours(time)} h" + (group.number("targetMinutes")?.let { " / ${hours(it.toInt())} h" } ?: ""),
-                group.number("targetMinutes")?.takeIf { it > 0 }?.let { (time / it).toFloat() })
-            ButtonTile("Edit targets", primary = false) { editing = !editing }
-            AnimatedVisibility(editing) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Input("Flight target", flightTarget, { flightTarget = it }, keyboard = digitsKeyboard)
-                    Input("Target hours", timeTarget, { timeTarget = it }, keyboard = decimalKeyboard)
-                    ButtonTile("Save targets") {
-                        val flights = flightTarget.trim().toIntOrNull()
-                        val mins = timeTarget.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 && it < 100_000 }?.let { (it * 60).roundToInt() }
-                        if (flightTarget.isNotBlank() && (flights == null || flights <= 0) || timeTarget.isNotBlank() && mins == null)
-                            state.message = Message("Group targets", "Enter positive targets in flights and hours.")
-                        else {
-                            state.saveGroup(group.copy().put("targetFlights", flights ?: JSONObject.NULL).put("targetMinutes", mins ?: JSONObject.NULL))
-                            editing = false
+            Panel {
+                PanelTitle("Group targets", "chart")
+                val time = totals?.let { data ->
+                    when {
+                        group.optBoolean("nightOnly") -> capacities.keys.sumOf(data::nightTime)
+                        group.optBoolean("approachesOnly") -> data.instrument
+                        group.text("capacity").isNotBlank() -> data.credit(group.text("capacity"))
+                        else -> data.block
+                    }
+                }
+                val flightGoal = group.number("targetFlights")?.takeIf { it > 0 }
+                val timeGoal = group.number("targetMinutes")?.takeIf { it > 0 }
+                val flightCount = totals?.flights?.size
+                Target("Flights", flightCount?.let { "$it" + (flightGoal?.let { goal -> " / ${goal.toInt()}" } ?: "") },
+                    flightCount?.let { count -> flightGoal?.let { (count / it).toFloat() } }, hasTarget = flightGoal != null)
+                Target("Time", time?.let { "${hours(it)} h" + (timeGoal?.let { goal -> " / ${hours(goal.toInt())} h" } ?: "") },
+                    time?.let { minutes -> timeGoal?.let { (minutes / it).toFloat() } }, hasTarget = timeGoal != null)
+                ButtonTile("Edit targets", primary = false) { editing = !editing }
+                AnimatedVisibility(editing) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Input("Flight target", flightTarget, { flightTarget = it }, keyboard = digitsKeyboard)
+                        Input("Target hours", timeTarget, { timeTarget = it }, keyboard = decimalKeyboard)
+                        ButtonTile("Save targets") {
+                            val flights = flightTarget.trim().toIntOrNull()
+                            val mins = timeTarget.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 && it < 100_000 }?.let { (it * 60).roundToInt() }
+                            if (flightTarget.isNotBlank() && (flights == null || flights <= 0) || timeTarget.isNotBlank() && mins == null)
+                                state.message = Message("Group targets", "Enter positive targets in flights and hours.")
+                            else {
+                                state.saveGroup(group.copy().put("targetFlights", flights ?: JSONObject.NULL).put("targetMinutes", mins ?: JSONObject.NULL))
+                                editing = false
+                            }
                         }
                     }
                 }
-            }
-            ButtonTile("Show matching flights", "plane", primary = false, enabled = totals.flights.isNotEmpty()) {
-                open(Screen("matches", entries = totals.flights, title = name))
-            }
-            if (presets.none { it.text("id") == group.text("id") }) {
-                ButtonTile("Edit group", "settings", primary = false) { open(Screen("group-edit", data = group)) }
-                ButtonTile("Remove group", primary = false) {
-                    state.message = Message("Remove group?", name, "filter", "Remove group", "Cancel", { state.saveGroup(group, true); close() }, true)
+                ButtonTile("Show matching flights", "plane", primary = false, enabled = totals?.flights?.isNotEmpty() == true) {
+                    open(Screen("matches", entries = totals?.flights.orEmpty(), title = name))
+                }
+                if (presets.none { it.text("id") == group.text("id") }) {
+                    ButtonTile("Edit group", "settings", primary = false) { open(Screen("group-edit", data = group)) }
+                    ButtonTile("Remove group", primary = false) {
+                        state.message = Message("Remove group?", name, "filter", "Remove group", "Cancel", { state.saveGroup(group, true); close() }, true)
+                    }
                 }
             }
+            Experience(totals)
         }
-        Experience(totals)
     }
 }
 
-@Composable private fun Target(title: String, value: String, fraction: Float?) {
+@Composable private fun Target(title: String, value: String?, fraction: Float?, hasTarget: Boolean = false) {
     val p = PaletteNow.current
     val color = if (fraction == null) p.tint else if (fraction >= 1) p.green else p.warning
-    ValueRow(title, value)
-    fraction?.let { Meter(it, color) }
+    MetricValue(title, value)
+    if (value == null && hasTarget) MetricPlaceholder(height = 6.dp)
+    else if (value != null) fraction?.let { Meter(it, color) }
 }
 
 internal data class Breakdown(val name: String, val minutes: Int, val flights: List<Entry>, val inPeriod: List<Entry>, val visits: Int = 0)
@@ -417,13 +520,22 @@ private const val minimumAircraftMinutes = 50 * 60
                 if (section in listOf("Crew", "Routes", "Ports")) Search(search, { search = it }, when (section) {
                     "Crew" -> "Find crew"; "Ports" -> "Find a port"; else -> "Find a route"
                 })
-                val data = remember(entries, inPeriod, section, rego, state.crewRoles, search, opening) {
-                    breakdown(entries, inPeriod, section, rego, state.crewRoles, state.profile.text("fullName"), opening)
-                        .mapValues { (_, value) -> value.filter { it.name.contains(search.trim(), true) } }
+                val roles = state.crewRoles
+                val owner = state.profile.text("fullName")
+                val metric = section
+                val registration = rego
+                val ranked = metricResult(entries, inPeriod, metric, registration, roles, owner, opening) {
+                    breakdown(entries, inPeriod, metric, registration, roles, owner, opening)
                 }
-                val sizes = data.values.flatten()
+                val isLoading = ranked == null
+                val query = search.trim()
+                val data = remember(ranked, query) {
+                    val rows = ranked.orEmpty()
+                    if (query.isEmpty()) rows else rows.mapValues { (_, group) -> group.filter { it.name.contains(query, true) } }
+                }
+                val sizes = remember(data) { data.values.flatten() }
                 val max = sizes.maxOfOrNull { if (section == "Ports") it.visits else it.minutes }?.coerceAtLeast(1) ?: 1
-                val chartTypes = if (section == "Aircraft") remember(inPeriod, opening) {
+                val chartTypes = if (section == "Aircraft" && !isLoading) remember(inPeriod, opening) {
                     val carried = opening.byType().mapKeys { it.key.uppercase(Locale.ROOT) }
                     inPeriod.filter { it.type.isNotBlank() }.groupBy { it.type.uppercase(Locale.ROOT) }
                         .mapValues { (type, flights) -> flights.sumOf(Entry::block) + (carried[type] ?: 0) }
@@ -431,74 +543,107 @@ private const val minimumAircraftMinutes = 50 * 60
                         .toList().sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first })
                         .map { it.first }
                 } else emptyList()
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (section == "Aircraft") 0.dp else 6.dp)) {
-                    when (section) {
-                        "Aircraft" -> {
-                            if (chartTypes.isNotEmpty()) item(key = "aircraft-history") {
-                                AircraftHoursChart(inPeriod, year, chartTypes, isolated) { name ->
-                                    isolated = if (isolated == name) null else name
+                MetricLoading(isLoading) {
+                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (section == "Aircraft") 0.dp else 6.dp)) {
+                        when (section) {
+                            "Aircraft" -> {
+                                if (isLoading || chartTypes.isNotEmpty()) item(key = "aircraft-history") {
+                                    if (isLoading) Panel {
+                                        PanelTitle("Hours by type over time", "chart")
+                                        MetricChartPlaceholder()
+                                        MetricPlaceholder(Modifier.width(124.dp))
+                                    } else AircraftHoursChart(inPeriod, year, chartTypes, isolated) { name ->
+                                        isolated = if (isolated == name) null else name
+                                    }
+                                    Spacer(Modifier.height(12.dp))
                                 }
-                                Spacer(Modifier.height(12.dp))
-                            }
-                            item(key = "aircraft-grouping") {
-                                AircraftListSurface(first = true, last = sizes.isEmpty()) {
-                                    Segments(aircraftGroupingLabels, aircraftGroupingLabels[if (rego) 1 else 0],
-                                        { rego = it == aircraftGroupingLabels[1] })
-                                    HorizontalDivider(color = palette.border)
-                                    if (sizes.isEmpty()) Txt(
-                                        if (rego) "Log an aircraft registration to see its hours here." else "No matching entries.",
-                                        14, color = palette.muted
-                                    )
+                                item(key = "aircraft-grouping") {
+                                    AircraftListSurface(first = true, last = sizes.isEmpty() && !isLoading) {
+                                        Segments(aircraftGroupingLabels, aircraftGroupingLabels[if (rego) 1 else 0],
+                                            { rego = it == aircraftGroupingLabels[1] })
+                                        HorizontalDivider(color = palette.border)
+                                        if (sizes.isEmpty() && !isLoading) Txt(
+                                            if (rego) "Log an aircraft registration to see its hours here." else "No matching entries.",
+                                            14, color = palette.muted
+                                        )
+                                    }
                                 }
-                            }
-                            val ranked = if (rego) sizes else sizes.filter { it.minutes >= minimumAircraftMinutes }
-                            val hidden = if (rego) emptyList() else sizes.filter { it.minutes < minimumAircraftMinutes }
-                            itemsIndexed(ranked, key = { _, row -> "aircraft/${row.name}" }) { index, row ->
-                                AircraftListSurface(last = index == ranked.lastIndex && hidden.isEmpty()) {
-                                    BreakdownRow(row, max, section, state, open)
+                                if (isLoading) items(5, key = { "aircraft-placeholder-$it" }) { index ->
+                                    AircraftListSurface(last = index == 4) { MetricBreakdownPlaceholder() }
                                 }
-                            }
-                            if (hidden.isNotEmpty()) item(key = "aircraft-off-chart") {
-                                AircraftListSurface(last = !low) {
-                                    if (ranked.isNotEmpty()) HorizontalDivider(color = palette.border)
-                                    OpenRow("Aircraft under 50 hours", "${hidden.size} types", "plane") { low = !low }
+                                val ranked = if (rego) sizes else sizes.filter { it.minutes >= minimumAircraftMinutes }
+                                val hidden = if (rego) emptyList() else sizes.filter { it.minutes < minimumAircraftMinutes }
+                                itemsIndexed(ranked, key = { _, row -> "aircraft/${row.name}" }) { index, row ->
+                                    AircraftListSurface(last = index == ranked.lastIndex && hidden.isEmpty()) {
+                                        BreakdownRow(row, max, section, state, open)
+                                    }
                                 }
-                            }
-                            if (low) itemsIndexed(hidden, key = { _, row -> "aircraft/${row.name}" }) { index, row ->
-                                AircraftListSurface(last = index == hidden.lastIndex) {
-                                    BreakdownRow(row, max, section, state, open)
+                                if (hidden.isNotEmpty()) item(key = "aircraft-off-chart") {
+                                    AircraftListSurface(last = !low) {
+                                        if (ranked.isNotEmpty()) HorizontalDivider(color = palette.border)
+                                        OpenRow("Aircraft under 50 hours", "${hidden.size} types", "plane") { low = !low }
+                                    }
                                 }
-                            }
-                        }
-                        "Crew" -> {
-                            if (sizes.isEmpty()) item {
-                                Panel { PanelTitle("Hours with crew", "chart"); Txt("No matching entries.", color = palette.muted) }
-                            }
-                            listOf("Pilots" to pilots, "Cabin Crew" to cabin).forEachIndexed { i, (label, expanded) ->
-                                val group = data[label].orEmpty()
-                                item(key = label) {
-                                    OpenRow(label, "${group.size} crew members", "crew") { if (i == 0) pilots = !pilots else cabin = !cabin }
-                                }
-                                if (expanded) items(group, key = { "$label/${it.name}" }) { row ->
-                                    Panel(spacing = 5) { BreakdownRow(row, max, section, state, open, label) }
+                                if (low) itemsIndexed(hidden, key = { _, row -> "aircraft/${row.name}" }) { index, row ->
+                                    AircraftListSurface(last = index == hidden.lastIndex) {
+                                        BreakdownRow(row, max, section, state, open)
+                                    }
                                 }
                             }
-                        }
-                        else -> {
-                            val heading = if (section == "Ports") "Arrivals by port" else "Hours by route"
-                            if (sizes.isEmpty()) item {
-                                Panel { PanelTitle(heading, "chart"); Txt("No matching entries.", color = palette.muted) }
-                            } else {
-                                item { PanelTitle(heading, "route") }
-                                items(sizes, key = { it.name }) { row ->
-                                    Panel(spacing = 5) { BreakdownRow(row, max, section, state, open) }
+                            "Crew" -> {
+                                if (sizes.isEmpty() && !isLoading) item {
+                                    Panel { PanelTitle("Hours with crew", "chart"); Txt("No matching entries.", color = palette.muted) }
+                                }
+                                listOf("Pilots" to pilots, "Cabin Crew" to cabin).forEachIndexed { i, (label, expanded) ->
+                                    val group = data[label].orEmpty()
+                                    item(key = label) {
+                                        CrewSectionRow(label, group.size, isLoading) { if (i == 0) pilots = !pilots else cabin = !cabin }
+                                    }
+                                    if (expanded && isLoading) items(4, key = { "$label-placeholder-$it" }) {
+                                        Panel(spacing = 5) { MetricBreakdownPlaceholder() }
+                                    }
+                                    if (expanded) items(group, key = { "$label/${it.name}" }) { row ->
+                                        Panel(spacing = 5) { BreakdownRow(row, max, section, state, open, label) }
+                                    }
+                                }
+                            }
+                            else -> {
+                                val heading = if (section == "Ports") "Arrivals by port" else "Hours by route"
+                                if (isLoading) {
+                                    item { PanelTitle(heading, "route") }
+                                    items(5, key = { "breakdown-placeholder-$it" }) { Panel(spacing = 5) { MetricBreakdownPlaceholder() } }
+                                } else if (sizes.isEmpty()) item {
+                                    Panel { PanelTitle(heading, "chart"); Txt("No matching entries.", color = palette.muted) }
+                                } else {
+                                    item { PanelTitle(heading, "route") }
+                                    items(sizes, key = { it.name }) { row ->
+                                        Panel(spacing = 5) { BreakdownRow(row, max, section, state, open) }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable private fun CrewSectionRow(label: String, count: Int, isLoading: Boolean, toggle: () -> Unit) {
+    if (!isLoading) {
+        OpenRow(label, "$count crew members", "crew", onTap = toggle)
+    } else {
+        val p = PaletteNow.current
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(p.inset).clickable(onClick = toggle)
+            .padding(horizontal = 11.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Glyph("crew", p.tint, Modifier.size(19.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Txt(label, 14, bold = true)
+                MetricPlaceholder(Modifier.width(68.dp), 11.dp)
+            }
+            Glyph("next", p.faint, Modifier.size(15.dp))
         }
     }
 }
@@ -555,7 +700,8 @@ private fun breakdown(entries: List<Entry>, inPeriod: List<Entry>, section: Stri
     val ownKey = crewIdentity(ownName)
     val words = ownName.split(' ').filter(String::isNotBlank)
     val ownShort = crewIdentity((words.firstOrNull()?.take(1) ?: "") + (words.lastOrNull() ?: ""))
-    val pilotNames = entries.flatMap { listOf(it.pic, it.copilot) }.map(::crewKey).filter(String::isNotBlank).toSet()
+    val pilotNames = if (section == "Crew") entries.flatMap { listOf(it.pic, it.copilot) }
+        .map(::crewKey).filter(String::isNotBlank).toSet() else emptySet()
     val raw = mutableMapOf<Pair<String, String>, MutableList<Entry>>()
     entries.forEach { item ->
         val names = when (section) {
@@ -770,14 +916,23 @@ private enum class Limit(val label: String, val hours: Int, val days: Int, val d
     val zone = ZoneId.of("Australia/Melbourne")
     val now = Instant.now()
     val today = now.atZone(zone).toLocalDate()
-    val roster = state.book.objectValue("roster").list("days")
-    val intervals = remember(state.book) { rosterDuties(roster, now) }
-    val flights = remember(state.entries) { state.entries.filter { !it.simulator && it.block > 0 &&
-        (it.on ?: it.off ?: Instant.EPOCH) <= now }.mapNotNull { entry ->
-        val day = entry.off?.atZone(zone)?.toLocalDate() ?: entry.date ?: return@mapNotNull null
-        val start = entry.off; val end = entry.on
-        LoggedTime(entry.block, day, if (start != null && end != null) Window(start, end, day) else null)
-    } }
+    val book = state.book
+    val entries = state.entries
+    val source = metricResult(book, entries, today) {
+        val roster = book.objectValue("roster").list("days")
+        val intervals = rosterDuties(roster, now)
+        val flights = entries.filter { !it.simulator && it.block > 0 &&
+            (it.on ?: it.off ?: Instant.EPOCH) <= now }.mapNotNull { entry ->
+            val day = entry.off?.atZone(zone)?.toLocalDate() ?: entry.date ?: return@mapNotNull null
+            val start = entry.off
+            val end = entry.on
+            LoggedTime(entry.block, day, if (start != null && end != null) Window(start, end, day) else null)
+        }
+        Triple(roster, intervals, flights)
+    }
+    val roster = source?.first.orEmpty()
+    val intervals = source?.second.orEmpty()
+    val flights = source?.third.orEmpty()
     val first = maxOf(today.minusYears(3), (flights.map { it.day } + intervals.map { it.day }).minOrNull() ?: today)
     val range = java.time.temporal.ChronoUnit.DAYS.between(first, today).toInt()
     var metric by rememberSaveable { mutableStateOf("Flight time · 28 days") }
@@ -786,7 +941,7 @@ private enum class Limit(val label: String, val hours: Int, val days: Int, val d
     fun end(day: LocalDate) = if (day >= today) now else day.plusDays(1).atStartOfDay(zone).toInstant()
     fun overlap(window: Window, start: Instant, end: Instant): Long =
         (minOf(window.end, end).epochSecond - maxOf(window.start, start).epochSecond).coerceAtLeast(0)
-    val points = remember(flights, intervals, selected, first, today) {
+    val points = if (source == null) null else metricResult(flights, intervals, selected, first, today) {
         val stats = ((first.minusDays(selected.trendDays.toLong())).toEpochDay()..today.toEpochDay()).map { stamp ->
             val day = LocalDate.ofEpochDay(stamp)
             val cutoff = end(day)
@@ -801,65 +956,81 @@ private enum class Limit(val label: String, val hours: Int, val days: Int, val d
     val through = first.plusDays(position.roundToInt().toLong())
     val lower = through.minusDays(selected.trendDays.toLong() - 1)
     val step = if (selected.trendDays > 50) 7 else 1
-    val chart = (0..selected.trendDays step step).map { d ->
+    val chart = points?.let { (0..selected.trendDays step step).map { d ->
         val index = position + d
         val whole = index.toInt().coerceIn(0, points.lastIndex)
         val a = points[whole]
         val b = points.getOrElse(whole + 1) { a }
         a + (b - a) * (index - whole).coerceIn(0f, 1f)
     }
-    FlowPage {
-        Panel {
-            PanelTitle(metric, "chart")
-            Txt("${lower.label()} – ${through.label()}", 13, color = p.muted)
-            Txt(if (selected.duty && roster.isEmpty()) "Roster needed" else hours(points[(position.roundToInt() + selected.trendDays).coerceIn(0, points.lastIndex)].roundToInt()) + " h",
-                24, bold = true, color = p.tint)
-            Trend(chart, maxOf(selected.hours * 60f, chart.maxOrNull() ?: 1f), p.tint, metric)
-            if (range > 0) Slider(value = position, onValueChange = { offset = range - it }, valueRange = 0f..range.toFloat(),
-                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Limits history" })
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Txt(first.label(), 11, color = p.faint)
-                Txt("Now", 11, color = p.tint)
+    }
+    MetricLoading(points == null) {
+        FlowPage {
+            Panel {
+                PanelTitle(metric, "chart")
+                if (points == null || chart == null) {
+                    MetricPlaceholder(Modifier.width(145.dp), 13.dp)
+                    MetricPlaceholder(Modifier.width(83.dp), 25.dp)
+                    MetricChartPlaceholder(height = 144.dp)
+                    MetricPlaceholder(height = 9.dp)
+                } else {
+                    Txt("${lower.label()} – ${through.label()}", 13, color = p.muted)
+                    Txt(if (selected.duty && roster.isEmpty()) "Roster needed" else hours(points[(position.roundToInt() + selected.trendDays).coerceIn(0, points.lastIndex)].roundToInt()) + " h",
+                        24, bold = true, color = p.tint)
+                    Trend(chart, maxOf(selected.hours * 60f, chart.maxOrNull() ?: 1f), p.tint, metric)
+                    if (range > 0) Slider(value = position, onValueChange = { offset = range - it }, valueRange = 0f..range.toFloat(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Limits history" })
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Txt(first.label(), 11, color = p.faint)
+                        Txt("Now", 11, color = p.tint)
+                    }
+                }
             }
-        }
-        PanelTitle("Rolling totals", "clock")
-        Txt("CAO 48.1 Appendix 2 reference limits.", 12, color = p.muted)
-        Limit.entries.forEach { limit ->
-            val cutoff = end(through)
-            val startDay = through.minusDays(limit.days.toLong() - 1)
-            val start = if (limit.duty) cutoff.minusSeconds(limit.days * 86400L) else startDay.atStartOfDay(zone).toInstant()
-            val value = if (limit.duty) intervals.sumOf { overlap(it, start, cutoff) } / 60
-            else flights.sumOf { item -> item.window?.let { overlap(it, start, cutoff) } ?: (item.duration * 60L).takeIf { item.day in startDay..through } ?: 0L } / 60
-            val color = if (value >= limit.hours * 60) p.warning else p.tint
-            Panel(Modifier.clickable { metric = limit.label }, edge = if (limit == selected) p.tint else p.border) {
-                PanelTitle(limit.label, "clock")
-                Txt(if (limit.duty && roster.isEmpty()) "Roster needed" else hours(value.toInt()) + " h", 24, bold = true, color = color)
-                Meter(value.toFloat() / (limit.hours * 60), color)
-                Txt("${limit.hours} h reference limit", 12, color = p.muted)
+            PanelTitle("Rolling totals", "clock")
+            Txt("CAO 48.1 Appendix 2 reference limits.", 12, color = p.muted)
+            Limit.entries.forEach { limit ->
+                val cutoff = end(through)
+                val startDay = through.minusDays(limit.days.toLong() - 1)
+                val start = if (limit.duty) cutoff.minusSeconds(limit.days * 86400L) else startDay.atStartOfDay(zone).toInstant()
+                val value = if (limit.duty) intervals.sumOf { overlap(it, start, cutoff) } / 60
+                else flights.sumOf { item -> item.window?.let { overlap(it, start, cutoff) } ?: (item.duration * 60L).takeIf { item.day in startDay..through } ?: 0L } / 60
+                val color = if (value >= limit.hours * 60) p.warning else p.tint
+                Panel(Modifier.clickable { metric = limit.label }, edge = if (limit == selected) p.tint else p.border) {
+                    PanelTitle(limit.label, "clock")
+                    if (source == null) {
+                        MetricPlaceholder(Modifier.width(84.dp), 26.dp)
+                        MetricPlaceholder(height = 6.dp)
+                    } else {
+                        Txt(if (limit.duty && roster.isEmpty()) "Roster needed" else hours(value.toInt()) + " h", 24, bold = true, color = color)
+                        Meter(value.toFloat() / (limit.hours * 60), color)
+                    }
+                    Txt("${limit.hours} h reference limit", 12, color = p.muted)
+                }
             }
         }
     }
 }
 
-@Composable private fun PersonalData(state: LogbookState, open: (Screen) -> Unit) {
-    val p = PaletteNow.current
-    var selected by rememberSaveable { mutableStateOf("Block hours") }
-    var year by rememberSaveable { mutableStateOf("All time") }
-    var average by rememberSaveable { mutableStateOf(false) }
-    val days = state.book.objectValue("roster").list("days")
-    val years = listOf("All time") + (days.mapNotNull { it.number("date")?.instant()?.day()?.year } + state.entries.mapNotNull { it.date?.year })
+private val personalMetrics = listOf("Block hours", "Duty", "Standby", "Positioning", "Overnights")
+
+private data class PersonalReport(
+    val years: List<String>, val labels: List<String>, val days: List<JSONObject>, val readings: Map<String, List<Int>>
+)
+
+private fun preparePersonal(book: JSONObject, entries: List<Entry>, current: Int?): PersonalReport {
+    val days = book.objectValue("roster").list("days")
+    val years = listOf("All time") + (days.mapNotNull { it.number("date")?.instant()?.day()?.year } + entries.mapNotNull { it.date?.year })
         .distinct().sortedDescending().map(Int::toString)
-    val current = year.toIntOrNull()
     val dateRows = days.filter { current == null || it.number("date")?.instant()?.day()?.year == current }
-    val window = remember(state.book, current) { rosterDuties(dateRows) }
-    val flights = state.entries.filter { !it.simulator && (current == null || it.date?.year == current) }
-    fun span(day: LocalDate?) = if (current == null) day?.year?.toString().orEmpty() else day?.format(DateTimeFormatter.ofPattern("MMM")).orEmpty()
+    val window = rosterDuties(dateRows)
+    val flights = entries.filter { !it.simulator && (current == null || it.date?.year == current) }
+    val monthFormat = DateTimeFormatter.ofPattern("MMM")
+    fun span(day: LocalDate?) = if (current == null) day?.year?.toString().orEmpty() else day?.format(monthFormat).orEmpty()
     val roster = dateRows.groupBy { span(it.number("date")?.instant()?.day()) }
     val blocks = flights.groupBy { span(it.date) }
     val shifts = window.groupBy { span(it.day) }
     val labels = if (current == null) (roster.keys + blocks.keys).filter(String::isNotBlank).distinct().sorted()
-    else (1..12).map { YearMonth.of(current, it).format(DateTimeFormatter.ofPattern("MMM")) }
-    val modes = listOf("Block hours", "Duty", "Standby", "Positioning", "Overnights")
+    else (1..12).map { YearMonth.of(current, it).format(monthFormat) }
     fun value(metric: String, name: String): Int {
         val records = roster[name].orEmpty()
         val activities = records.flatMap { it.list("activities") }
@@ -871,32 +1042,65 @@ private enum class Limit(val label: String, val hours: Int, val days: Int, val d
             else -> blocks[name].orEmpty().sumOf(Entry::block)
         }
     }
-    FlowPage {
-        Pick("Period", year, years, dayReportStyle = true) { year = it }
-        Segments(modes, selected, { selected = it })
-        Panel {
-            PanelTitle(selected, "chart")
-            if (labels.isEmpty()) Txt("Sync a roster to see workload and trip data.", color = p.muted)
-            else {
-                val readings = labels.map { value(selected, it) }
-                Txt(if (selected == "Overnights") readings.sum().toString() else hours(readings.sum()) + " h", 25, bold = true, color = p.tint)
-                ToggleRow("Monthly average", average) { average = it }
-                Bars(labels, listOf(selected to readings.map { amount -> if (average && current == null) amount / 12 else amount }), selected)
+    val readings = personalMetrics.associateWith { metric -> labels.map { value(metric, it) } }
+    val visibleDays = dateRows.filter { it.list("activities").isNotEmpty() }.sortedByDescending { it.number("date") }.take(100)
+    return PersonalReport(years, labels, visibleDays, readings)
+}
+
+@Composable private fun PersonalData(state: LogbookState, open: (Screen) -> Unit) {
+    val p = PaletteNow.current
+    var selected by rememberSaveable { mutableStateOf("Block hours") }
+    var year by rememberSaveable { mutableStateOf("All time") }
+    var average by rememberSaveable { mutableStateOf(false) }
+    val book = state.book
+    val entries = state.entries
+    val current = year.toIntOrNull()
+    val report = metricResult(book, entries, current) { preparePersonal(book, entries, current) }
+    var availableYears by remember { mutableStateOf(listOf("All time")) }
+    LaunchedEffect(report?.years) { report?.years?.let { availableYears = it } }
+    val years = report?.years ?: availableYears
+    val labels = report?.labels.orEmpty()
+    val dateRows = report?.days.orEmpty()
+    val values = report?.readings.orEmpty()
+    MetricLoading(report == null) {
+        FlowPage {
+            Pick("Period", year, years, dayReportStyle = true) { year = it }
+            Segments(personalMetrics, selected, { selected = it })
+            Panel {
+                PanelTitle(selected, "chart")
+                if (report == null) {
+                    MetricPlaceholder(Modifier.width(90.dp), 27.dp)
+                    ToggleRow("Monthly average", average) { average = it }
+                    MetricChartPlaceholder()
+                } else if (labels.isEmpty()) Txt("Sync a roster to see workload and trip data.", color = p.muted)
+                else {
+                    val readings = values.getValue(selected)
+                    Txt(if (selected == "Overnights") readings.sum().toString() else hours(readings.sum()) + " h", 25, bold = true, color = p.tint)
+                    ToggleRow("Monthly average", average) { average = it }
+                    Bars(labels, listOf(selected to readings.map { amount -> if (average && current == null) amount / 12 else amount }), selected)
+                }
             }
-        }
-        if (labels.isNotEmpty()) Panel {
-            PanelTitle("Flight and duty hours", "chart")
-            Bars(labels, listOf("Block" to labels.map { value("Block hours", it) },
-                "Other duty" to labels.map { (value("Duty", it) - value("Block hours", it)).coerceAtLeast(0) }), "Flight and duty hours")
-            Txt("Block hours · Other duty", 12, color = p.muted)
-        }
-        Panel {
-            PanelTitle("Roster activity", "calendar")
-            if (dateRows.isEmpty()) Txt("No roster days for this period.", color = p.muted)
-            else dateRows.filter { it.list("activities").isNotEmpty() }.sortedByDescending { it.number("date") }.take(100).forEach { rosterDay ->
-                OpenRow(rosterDay.number("date")?.instant()?.day()?.label().orEmpty(),
-                    rosterDay.list("activities").joinToString(" · ") { it.text("code") }, "calendar") {
-                    open(Screen("duty", data = rosterDay))
+            if (report == null || labels.isNotEmpty()) Panel {
+                PanelTitle("Flight and duty hours", "chart")
+                if (report == null) {
+                    MetricChartPlaceholder()
+                } else {
+                    val block = values.getValue("Block hours")
+                    val duty = values.getValue("Duty")
+                    Bars(labels, listOf("Block" to block,
+                        "Other duty" to duty.zip(block) { dutyTime, blockTime -> (dutyTime - blockTime).coerceAtLeast(0) }), "Flight and duty hours")
+                }
+                Txt("Block hours · Other duty", 12, color = p.muted)
+            }
+            Panel {
+                PanelTitle("Roster activity", "calendar")
+                if (report == null) repeat(3) { MetricBreakdownPlaceholder() }
+                else if (dateRows.isEmpty()) Txt("No roster days for this period.", color = p.muted)
+                else dateRows.forEach { rosterDay ->
+                    OpenRow(rosterDay.number("date")?.instant()?.day()?.label().orEmpty(),
+                        rosterDay.list("activities").joinToString(" · ") { it.text("code") }, "calendar") {
+                        open(Screen("duty", data = rosterDay))
+                    }
                 }
             }
         }

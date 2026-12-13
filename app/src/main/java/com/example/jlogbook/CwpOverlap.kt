@@ -7,6 +7,21 @@ import kotlin.math.abs
 
 internal data class RosterLink(val savedID: String, val source: Entry)
 
+// Proposes a uniquely identified CWP sector while preserving the saved record until acceptance.
+internal data class RosterReplacement(val saved: Entry, val source: Entry) {
+    fun replacement(): Entry {
+        val details = source.details.copy()
+        val raw = source.raw.copy().put("id", saved.id)
+        if (saved.id != source.id) details.put("cwpSourceFlightID", source.id)
+        saved.details.opt("remarks")?.let { details.put("remarks", it) }
+        if (source.registration.isBlank() && source.type == saved.type && saved.registration.isNotBlank()) {
+            raw.put("registration", saved.registration)
+            saved.details.opt("literalRegistration")?.let { details.put("literalRegistration", it) }
+        }
+        return saved.copy(raw = raw.put("details", details))
+    }
+}
+
 internal fun reconcileRosterImports(review: ImportReview, existing: List<Entry>, airport: (String) -> String): ImportReview {
     val flights = existing.filterNot(Entry::simulator)
     val matches = review.entries.filterNot(Entry::simulator).associate { source ->

@@ -101,6 +101,7 @@ import java.time.YearMonth
     val selected = remember { mutableStateMapOf<String, Boolean>().apply {
         review.entries.forEach { put(it.key, true) }
     } }
+    val pending = remember(state.book) { state.book.pendingRosterReplacementIDs() }
     val count = review.entries.count { selected[it.key] == true }
     Column(Modifier.fillMaxSize().background(p.canvas).navigationBarsPadding()) {
         ModalHeader(if (review.roster) "Review flights" else "Review import", "import", "Cancel", close)
@@ -112,6 +113,17 @@ import java.time.YearMonth
                     ValueRow("Flights", review.entries.count { !it.simulator }.toString())
                     ValueRow("Simulator sessions", review.entries.count { it.simulator }.toString())
                     if (review.duplicates > 0) ValueRow("Already recorded", review.duplicates.toString())
+                    if (review.roster) {
+                        val newFlights = review.entries.filterNot(Entry::simulator)
+                        val found = newFlights.count { it.registration.isNotBlank() }
+                        if (newFlights.isNotEmpty()) {
+                            ValueRow("New flights with registrations", found.toString())
+                            ValueRow("New flights still missing a registration", (newFlights.size - found).toString())
+                        }
+                        if (review.registrationMatches.isNotEmpty()) {
+                            ValueRow("Matches for saved flights", review.registrationMatches.size.toString())
+                        }
+                    }
                     if (review.days.isNotEmpty()) ValueRow("Roster days", review.days.size.toString())
                     if (review.warnings.isNotEmpty()) {
                         Txt(review.warnings.take(7).joinToString("\n"), 13, color = p.warning)
@@ -121,6 +133,19 @@ import java.time.YearMonth
                         val select = count != review.entries.size
                         review.entries.forEach { selected[it.key] = select }
                     }
+                }
+            }
+            val candidates = review.rosterReplacements.filter { it.saved.id in pending }
+            if (review.roster && pending.size > candidates.size) {
+                item { Txt("Some requested replacements have no changed sector in this download. You can edit those flights directly.", 13) }
+            }
+            items(candidates, key = { it.saved.key }) { candidate ->
+                Panel {
+                    PanelTitle("Replace ${candidate.saved.number} from roster", "sync")
+                    ValueRow("Saved (UTC)", "${candidate.saved.off?.clock().orEmpty()} → ${candidate.saved.on?.clock().orEmpty()} · ${candidate.saved.type}")
+                    ValueRow("Roster (UTC)", "${candidate.source.off?.clock().orEmpty()} → ${candidate.source.on?.clock().orEmpty()} · ${candidate.source.type}")
+                    Txt("This uses the roster’s times and credits.", 13)
+                    ButtonTile("Use roster version", "check") { state.acceptRosterReplacement(candidate) }
                 }
             }
             items(review.entries, key = Entry::key) { entry ->

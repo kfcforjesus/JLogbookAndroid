@@ -136,17 +136,67 @@ internal data class Entry(val simulator: Boolean, val raw: JSONObject, val histo
 internal fun JSONObject.deletedFlightIDs(): Set<String> =
     optJSONArray("deletedFlightIDs")?.strings().orEmpty().toSet()
 
+// Carries reversible roster actions in the same history as corrections on linked devices.
+internal enum class FlightRosterAction(val reason: String) {
+    EXCLUDED("Excluded from logbook."),
+    RESTORED("Restored excluded flight."),
+    REQUESTED("Requested replacement from roster."),
+    REPLACED("Replaced from roster."),
+    CANCELLED("Cancelled roster replacement.")
+}
+
+internal fun Entry.rosterSourceID(): String? = details.text("cwpSourceFlightID").takeIf(String::isNotBlank)
+    ?: id.takeIf { it.split('|').let { parts -> parts.size == 5 && parts.first().toLongOrNull() != null } }
+
+private val rosterActions = FlightRosterAction.entries.associateBy(FlightRosterAction::reason)
+private val rosterActionOrder = compareBy<JSONObject> { it.number("recordedAt") }.thenBy { it.text("id").uppercase() }
+
+internal fun JSONObject.excludedFlightIDs(): Set<String> = deletedFlightIDs().toMutableSet().apply {
+    val actions = list("flightCorrections").filter {
+        it.text("discardedDuplicateID").isNotBlank() ||
+            rosterActions[it.text("reason")] in setOf(FlightRosterAction.EXCLUDED, FlightRosterAction.RESTORED)
+    }
+    for (change in actions.sortedWith(rosterActionOrder)) {
+        change.text("discardedDuplicateID").takeIf(String::isNotBlank)?.let { add(it) }
+        val entry = Entry(false, change.objectValue("replacement"))
+        val ids = listOfNotNull(entry.id, entry.rosterSourceID())
+        when (rosterActions[change.text("reason")]) {
+            FlightRosterAction.EXCLUDED -> addAll(ids)
+            FlightRosterAction.RESTORED -> removeAll(ids.toSet())
+            else -> Unit
+        }
+    }
+}
+
+internal fun JSONObject.pendingRosterReplacementIDs(): Set<String> {
+    val actions = list("flightCorrections").filter { it.text("reason") in rosterActions }.sortedWith(rosterActionOrder)
+        .associateBy { it.objectValue("replacement").text("id") }
+    return actions.filterValues { it.text("reason") == FlightRosterAction.REQUESTED.reason }.keys - excludedFlightIDs()
+}
+
+internal fun recordFlightRosterAction(book: JSONObject, flight: Entry, action: FlightRosterAction): JSONObject =
+    book.copy().apply {
+        if (action == FlightRosterAction.EXCLUDED) {
+            put("deletedFlightIDs", JSONArray((book.deletedFlightIDs() + listOfNotNull(flight.id, flight.rosterSourceID())).sorted()))
+        }
+        getJSONArray("flightCorrections").put(correction(flight.raw, action.reason, userEdited = true))
+    }
+
+internal fun JSONObject.isRosterControl(): Boolean =
+    rosterActions[text("reason")]?.let { it != FlightRosterAction.REPLACED } == true
+
 internal fun JSONObject.isManualFlightEdit(): Boolean = optBoolean("userEdited", isNull("reason") ||
     text("reason") in setOf("Edited in JLogbook Web.", "Restored an earlier version in JLogbook Web."))
 
 internal fun effectiveEntries(book: JSONObject, includeDeleted: Boolean = false): List<Entry> = listOf(false, true).flatMap { sim ->
     val kind = if (sim) "simulator" else "flight"
     val histories = book.list(kind + "Corrections").groupBy { it.objectValue("replacement").text("id") }
-    val deleted = if (sim || includeDeleted) emptySet() else book.deletedFlightIDs()
+    val deleted = if (sim || includeDeleted) emptySet() else book.excludedFlightIDs()
     book.list(if (sim) "simulatorFlights" else "flights").filter { it.text("id") !in deleted }.map { original ->
         val history = histories[original.text("id")].orEmpty()
-        val current = if (sim) history.lastOrNull() else history.lastOrNull { it.isManualFlightEdit() } ?: history.lastOrNull()
-        Entry(sim, current?.getJSONObject("replacement") ?: original, history)
+        val changes = if (sim) history else history.filterNot(JSONObject::isRosterControl)
+        val current = if (sim) changes.lastOrNull() else changes.lastOrNull { it.isManualFlightEdit() } ?: changes.lastOrNull()
+        Entry(sim, current?.getJSONObject("replacement") ?: original, changes)
     }
 }.sortedWith(compareByDescending<Entry> { it.off ?: it.date?.atStartOfDay()?.toInstant(UTC) }.thenBy { it.id })
 
@@ -180,6 +230,7 @@ internal fun validateBook(book: JSONObject, requireCollections: Boolean = true) 
 internal fun snapshot(book: JSONObject) = json("identifier" to book.text("identifier")).apply {
     recordKeys.forEach { put(it, book.getJSONArray(it)) }
     book.optJSONObject("openingBalance")?.let { put("openingBalance", it) }
+    book.optJSONObject("roster")?.let { put("roster", it) }
     book.optJSONArray("deletedFlightIDs")?.let { put("deletedFlightIDs", it) }
 }
 
@@ -188,6 +239,7 @@ internal fun applyWebRecords(
 ) = local.copy().apply {
     recordKeys.forEach { put(it, records.getJSONArray(it)) }
     records.optJSONObject("openingBalance")?.let { put("openingBalance", it) }
+    records.optJSONObject("roster")?.let { put("roster", it) }
     val deleted = local.deletedFlightIDs() + records.deletedFlightIDs()
     if (deleted.isNotEmpty()) put("deletedFlightIDs", JSONArray(deleted.sorted()))
     if (flightAliases.isNotEmpty()) {
@@ -224,6 +276,14 @@ internal fun reconcileWebRecords(
     if (combined.isNotEmpty()) aligned.put("deletedFlightIDs", JSONArray(combined.sorted()))
     val result = reconcile(aligned, remote, choices, sameOriginal = ::sameWebEntry, protectManual = true)
     if (opening != null) result.book.put("openingBalance", opening)
+    val roster = local.optJSONObject("roster")
+    val sharedRoster = remote.optJSONObject("roster")
+    if (roster != null && sharedRoster != null) {
+        val days = mergeRosterDays(roster.list("days"), sharedRoster.list("days"))
+        result.book.put("roster", json("days" to JSONArray(days)))
+    } else {
+        (sharedRoster ?: roster)?.let { result.book.put("roster", it) }
+    }
     return result.copy(flightAliases = aliases)
 }
 internal fun resolveDuplicateFlight(book: JSONObject, pair: DuplicateFlightPair, keepID: String): JSONObject {
@@ -324,10 +384,12 @@ internal fun reconcile(
                 versions += if (l.size > r.size) l else r
                 continue
             }
-            val leftEdit = if (protectManual && !simulator) l.lastOrNull { it.isManualFlightEdit() } else null
-            val rightEdit = if (protectManual && !simulator) r.lastOrNull { it.isManualFlightEdit() } else null
-            val leftCurrent = (leftEdit ?: l.lastOrNull())?.getJSONObject("replacement") ?: localOriginal
-            val rightCurrent = (rightEdit ?: r.lastOrNull())?.getJSONObject("replacement") ?: original
+            val leftChanges = if (simulator) l else l.filterNot(JSONObject::isRosterControl)
+            val rightChanges = if (simulator) r else r.filterNot(JSONObject::isRosterControl)
+            val leftEdit = if (protectManual && !simulator) leftChanges.lastOrNull { it.isManualFlightEdit() } else null
+            val rightEdit = if (protectManual && !simulator) rightChanges.lastOrNull { it.isManualFlightEdit() } else null
+            val leftCurrent = (leftEdit ?: leftChanges.lastOrNull())?.getJSONObject("replacement") ?: localOriginal
+            val rightCurrent = (rightEdit ?: rightChanges.lastOrNull())?.getJSONObject("replacement") ?: original
             val conflict = EntryConflict(Entry(simulator, leftCurrent, l), Entry(simulator, rightCurrent, r))
             val keepLocal = choices[conflict.key] ?: when {
                 leftEdit != null && rightEdit == null -> true
@@ -410,12 +472,13 @@ internal fun editBook(book: JSONObject, entries: List<Entry>, updateExisting: Bo
         val known = originals.objects().map { it.text("id") }.toMutableSet()
         val correctionsByEntry = versions.objects().groupBy { it.objectValue("replacement").text("id") }
         val latest = correctionsByEntry.mapValues { (_, history) ->
-            val current = if (simulator) history.last() else history.lastOrNull { it.isManualFlightEdit() } ?: history.last()
-            current.objectValue("replacement")
+            val changes = if (simulator) history else history.filterNot(JSONObject::isRosterControl)
+            val current = if (simulator) changes.lastOrNull() else changes.lastOrNull { it.isManualFlightEdit() } ?: changes.lastOrNull()
+            current?.objectValue("replacement")
         }
         val previous = originals.objects().associateBy { it.text("id") }.toMutableMap()
-        val deleted = if (simulator) emptySet() else book.deletedFlightIDs()
-        val protected = if (simulator || userEdited) emptySet() else versions.objects().filter { it.isManualFlightEdit() }
+        val deleted = if (simulator) emptySet() else book.excludedFlightIDs()
+        val protected = if (simulator || userEdited) emptySet() else versions.objects().filter { it.isManualFlightEdit() && !it.isRosterControl() }
             .map { it.objectValue("replacement").text("id") }.toSet()
         items.filterNot { it.id in deleted || it.id in protected }.forEach { entry ->
             if (known.add(entry.id)) {

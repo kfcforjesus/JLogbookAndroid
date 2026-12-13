@@ -23,7 +23,10 @@ import kotlin.coroutines.resume
 internal data class ImportReview(
     val entries: List<Entry>, val warnings: List<String> = emptyList(), val duplicates: Int = 0,
     val days: List<JSONObject> = emptyList(), val opening: JSONObject? = null, val roster: Boolean = false,
-    val links: List<RosterLink> = emptyList()
+    val links: List<RosterLink> = emptyList(),
+    val rosterReplacements: List<RosterReplacement> = emptyList(),
+    val registrationMatches: List<Entry> = emptyList(),
+    val coveredRosterDates: Set<LocalDate> = emptySet()
 )
 
 internal class LocalInterchange(private val context: Context) {

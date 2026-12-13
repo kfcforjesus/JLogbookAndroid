@@ -1,5 +1,6 @@
 package com.example.jlogbook
 
+import android.content.ContextWrapper
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -161,6 +162,35 @@ class PortVerification {
 
         val opposite = resolveDuplicateFlight(stale, pair, original.text("id"))
         assertTrue(runCatching { reconcileWebRecords(resolved, opposite) }.isFailure)
+    }
+
+    @Test fun rosterReplacementAndExclusionKeepTheOriginalAndSurviveLinkedSync() {
+        val initial = sample("JQ526")
+        val sourceID = "20344|JQ526|SYD|MEL|0"
+        val saved = initial.copy(raw = initial.raw.copy().put("details", initial.details.copy()
+            .put("cwpSourceFlightID", sourceID).put("remarks", "Recorded by pilot")))
+        val stale = editBook(emptyBook(), listOf(saved), updateExisting = false)
+        val queued = recordFlightRosterAction(stale, saved, FlightRosterAction.REQUESTED)
+        assertEquals(setOf(saved.id), queued.pendingRosterReplacementIDs())
+        assertTrue(effectiveEntries(queued).single().raw.same(saved.raw))
+
+        val source = saved.copy(raw = saved.raw.copy().put("id", sourceID).put("aircraftType", "A321 NEO"))
+        val replaced = RosterReplacement(saved, source).replacement()
+        val corrected = recordFlightRosterAction(queued, replaced, FlightRosterAction.REPLACED)
+        assertTrue(corrected.pendingRosterReplacementIDs().isEmpty())
+        assertEquals("A321 NEO", effectiveEntries(corrected).single().type)
+        assertEquals("Recorded by pilot", effectiveEntries(corrected).single().details.text("remarks"))
+        assertTrue(corrected.list("flights").single().same(saved.raw))
+
+        val excluded = recordFlightRosterAction(corrected, replaced, FlightRosterAction.EXCLUDED)
+        assertEquals(setOf(saved.id, sourceID), excluded.excludedFlightIDs())
+        assertTrue(effectiveEntries(excluded).isEmpty())
+        val restored = recordFlightRosterAction(excluded, replaced, FlightRosterAction.RESTORED)
+        assertTrue(restored.excludedFlightIDs().isEmpty())
+        val result = reconcileWebRecords(snapshot(restored), snapshot(excluded))
+        assertTrue(result.conflicts.isEmpty())
+        assertEquals("A321 NEO", effectiveEntries(result.book).single().type)
+        assertTrue(result.book.excludedFlightIDs().isEmpty())
     }
 
     @Test fun aircraftHistoryDoesNotMatchFlightNumbers() {
@@ -372,6 +402,105 @@ class PortVerification {
         assertEquals("VH-ABC", result.single().registration)
     }
 
+    @Test fun newRosterImportChecksPublicTracksForRecentMissingRegistrations() {
+        val start = java.time.Instant.parse("2026-11-22T00:10:00Z")
+        fun sector(number: String, time: java.time.Instant) = sample(number).let { entry ->
+            entry.copy(raw = entry.raw.copy().put("registration", "").put("offBlock", time.apple())
+                .put("onBlock", time.plusSeconds(6000).apple()).apply { remove("loggedBlock") })
+        }
+        val recent = sector("JQ526H", start)
+        val older = sector("JQ518", java.time.Instant.parse("2024-11-06T00:10:00Z")).let {
+            it.copy(raw = it.raw.copy().put("origin", "PER"))
+        }
+        var queries = 0
+        val transport = object : Transport() {
+            override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                              limit: Int, timeout: Int, prefixOnly: Boolean): Reply {
+                if (method == "GET") {
+                    return Reply(200, """{"first_date":"2025-06-11","last_date":"2026-11-28"}""".toByteArray())
+                }
+                queries++
+                val prefixes = JSONObject(requireNotNull(body).toString(Charsets.UTF_8))
+                    .objectValue("match").list("or").map { it.text("callsign_prefix") }
+                assertTrue("JST526" in prefixes)
+                assertFalse(prefixes.any { it.endsWith("518") })
+                val actual = json("callsign" to "JST526", "registration" to "VH-ABC", "start_ts" to "2026-11-22T00:22:00Z",
+                    "end_ts" to "2026-11-22T01:46:00Z", "start_airport_ident" to "YSSY",
+                    "end_airport_ident" to "YMML", "requires_arrival_match" to true)
+                val other = actual.copy().put("registration", "VH-XYZ").put("end_airport_ident", "YBBN")
+                return Reply(200, json("flights" to JSONArray(listOf(other, actual))).toString().toByteArray())
+            }
+        }
+        val lookup = RegistrationLookup(context, transport)
+        val flights = listOf(recent, older)
+        assertTrue(lookup.historical(flights, emptyList()).isEmpty())
+        val matched = lookup.rosterImport(emptyList(), emptyList(), flights, setOf(start.day()), now = start.plusSeconds(86_400))
+        assertEquals(1, queries)
+        assertEquals(recent.id, matched.single().id)
+        assertEquals("VH-ABC", matched.single().registration)
+    }
+
+    @Test fun rosterRegistrationRetriesSavedFlightsAndUsesArrivalForARegionalTrack() {
+        val off = java.time.Instant.parse("2026-12-12T05:52:00Z")
+        val on = java.time.Instant.parse("2026-12-12T07:00:00Z")
+        val template = sample("JQ524")
+        val flight = template.copy(raw = template.raw.copy().put("origin", "MEL").put("destination", "SYD")
+            .put("registration", "").put("offBlock", off.apple()).put("onBlock", on.apple()).apply { remove("loggedBlock") })
+        var sydneyRequests = 0
+        val publicTracks = object : Transport() {
+            override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                              limit: Int, timeout: Int, prefixOnly: Boolean): Reply {
+                if (java.net.URI(url).host == "adsb.aero") return Reply(503, ByteArray(0))
+                assertEquals("adsb.16right.com", java.net.URI(url).host)
+                sydneyRequests++
+                fun track(marks: String, destination: String) = listOf("", marks,
+                    "12/12/2026 17:25:16", "12/12/2026 18:00:45", "JST524", "", "", "", "", "",
+                    "<span>YMML</span> - <span>$destination</span>")
+                return Reply(200, JSONArray(listOf(track("VH-ABC", "YSSY"), track("VH-XYZ", "YBBN")))
+                    .toString().toByteArray())
+            }
+        }
+        val fixtureCache = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "roster-registration").toFile()
+        val fixtureContext = object : ContextWrapper(context) {
+            override fun getCacheDir() = fixtureCache
+        }
+        val lookup = RegistrationLookup(fixtureContext, publicTracks)
+        val aucklandDeparture = java.time.Instant.parse("2026-12-11T12:30:00Z")
+        val earlyFlight = flight.copy(raw = flight.raw.copy().put("origin", "NZAA").put("offBlock", aucklandDeparture.apple()))
+        assertEquals(off.day(), lookup.rosterDate(earlyFlight))
+        val previousDay = off.minusSeconds(86_400)
+        val boundary = flight.copy(raw = flight.raw.copy().put("id", "outside-roster-day")
+            .put("offBlock", previousDay.apple()).put("onBlock", on.minusSeconds(86_400).apple()))
+        val outsideEvidence = Movement("JQ524", "VH-OUT", previousDay, on.minusSeconds(86_400), "YMML", "YSSY")
+        val sourceWithDifferentTimes = flight.copy(raw = flight.raw.copy()
+            .put("offBlock", off.minusSeconds(3600).apple()).put("onBlock", on.minusSeconds(3600).apple()))
+        val matches = try {
+            lookup.rosterImport(listOf(flight, boundary), listOf(outsideEvidence),
+                listOf(sourceWithDifferentTimes), setOf(off.day()), now = on.plusSeconds(20 * 86_400))
+        } finally {
+            fixtureCache.deleteRecursively()
+        }
+        assertEquals(1, sydneyRequests)
+        assertEquals("VH-ABC", matches.single().registration)
+
+        val original = editBook(emptyBook(), listOf(flight), updateExisting = false)
+        val pilotEdit = flight.copy(raw = flight.raw.copy().put("details", flight.details.copy().put("remarks", "Keep this note")))
+        val corrected = editBook(original, listOf(pilotEdit), updateExisting = true, userEdited = true)
+        val (updated, count) = applyRegistrationMatches(corrected, matches)
+        val saved = effectiveEntries(updated).single()
+        assertEquals(1, count)
+        assertEquals("VH-ABC", saved.registration)
+        assertEquals("Keep this note", saved.details.text("remarks"))
+        assertEquals(off, saved.off)
+        assertEquals(on, saved.on)
+        assertEquals(0, applyRegistrationMatches(updated, matches).second)
+        val changed = corrected.copy().apply {
+            getJSONArray("flightCorrections").put(correction(pilotEdit.raw.copy().put("offBlock", off.plusSeconds(60).apple()),
+                userEdited = true))
+        }
+        assertEquals(0, applyRegistrationMatches(changed, matches).second)
+    }
+
     @Test fun usesLegacyHistoricalSourcesOnlyWithCorroboratedEvidence() {
         val testCache = java.io.File.createTempFile("jlogbook-history", ".cache", context.cacheDir)
         assertTrue(testCache.delete() && testCache.mkdir())
@@ -552,6 +681,71 @@ class PortVerification {
                 assertTrue(exported.contains("0.750000"))
             } finally { engine.close() }
         }
+    }
+
+    @Test fun rosterPdfUsesPrintedDutyDatesAndIgnoresTheReportAppendix() {
+        val pdf = android.graphics.pdf.PdfDocument()
+        val ink = android.graphics.Paint().apply { textSize = 8f }
+
+        fun page(pageNumber: Int, from: String, until: String, body: (android.graphics.Canvas) -> Unit) {
+            val page = pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(612, 792, pageNumber).create())
+            val canvas = page.canvas
+            canvas.drawText("12DEC25", 40f, 34f, ink)
+            canvas.drawText("SYD", 40f, 57f, ink)
+            canvas.drawText(from, 267f, 57f, ink)
+            canvas.drawText("-", 303f, 57f, ink)
+            canvas.drawText(until, 308f, 57f, ink)
+            canvas.drawText("PILOT", 114f, 81f, ink)
+            body(canvas)
+            pdf.finishPage(page)
+        }
+
+        fun android.graphics.Canvas.row(y: Float, vararg cells: Pair<Float, String>) =
+            cells.forEach { (x, value) -> drawText(value, x, y, ink) }
+
+        page(1, "01DEC25", "31DEC25") { canvas ->
+            canvas.row(134f, 42f to "30SUN", 114f to "OFF")
+            canvas.row(150f, 42f to "01MON", 114f to "JQ764", 154f to "11:25", 181f to "SYD",
+                216f to "12:32", 250f to "ADL", 282f to "14:09", 343f to "320")
+            canvas.row(166f, 42f to "06SAT", 114f to "JQ766", 181f to "SYD", 216f to "17:21",
+                250f to "ADL", 282f to "18:51", 343f to "320")
+        }
+        page(2, "01DEC25", "31DEC25") { canvas ->
+            canvas.row(134f, 114f to "JQ769", 181f to "ADL", 216f to "19:34", 250f to "SYD", 282f to "21:55")
+            canvas.row(150f, 42f to "12FRI", 114f to "JQ458", 181f to "SYD", 216f to "10:20",
+                250f to "BNK", 282f to "11:36", 343f to "320")
+            canvas.row(166f, 42f to "16TUE", 114f to "ADM", 154f to "09:00", 181f to "SYD",
+                216f to "09:00", 250f to "SYD", 282f to "17:00", 312f to "17:00")
+        }
+        page(3, "01DEC25", "31DEC25") { canvas ->
+            canvas.row(132f, 41f to "Crew onboard")
+            canvas.row(148f, 114f to "JQ600", 181f to "SYD", 216f to "12:32", 250f to "MEL", 282f to "14:09")
+        }
+        page(4, "01DEC25", "31DEC25") { canvas ->
+            canvas.row(134f, 114f to "JQ601", 181f to "SYD", 216f to "12:32", 250f to "MEL", 282f to "14:09")
+        }
+        page(5, "01JAN26", "31JAN26") { canvas ->
+            canvas.row(134f, 42f to "01THU", 114f to "OFF")
+        }
+
+        val data = java.io.ByteArrayOutputStream().also { pdf.writeTo(it); pdf.close() }.toByteArray()
+        val review = CwpService(context).readPdf(data, JSONObject(), emptyList())
+        val expectedDays = listOf("2025-11-30", "2025-12-01", "2025-12-06", "2025-12-12", "2025-12-16", "2026-01-01")
+        assertEquals(expectedDays, review.days.map { it.number("date")?.instant()?.day().toString() })
+        val december = LocalDate.of(2025, 12, 1)
+        val dates = mapOf("JQ764" to december, "JQ766" to december.plusDays(5),
+            "JQ769" to december.plusDays(5), "JQ458" to december.plusDays(11))
+        assertEquals(dates, review.entries.associate {
+            it.number to LocalDate.ofEpochDay(it.id.substringBefore('|').toLong())
+        })
+        val earlySector = review.entries.single { it.number == "JQ458" }
+        assertEquals(december.plusDays(10).atClock("23:20"), earlySector.off)
+        val archiveActivities = review.days.flatMap { it.list("activities") }
+        assertEquals(setOf("OFF", "JQ764", "JQ766", "JQ769", "JQ458", "ADM"),
+            archiveActivities.map { it.text("code") }.toSet())
+        val admin = archiveActivities.single { it.text("code") == "ADM" }
+        assertEquals(admin.number("arrival"), admin.number("checkOut"))
+        assertEquals(8 * 3600.0, requireNotNull(admin.number("checkOut")) - requireNotNull(admin.number("checkIn")), 0.0)
     }
 
     @Test fun pdfReportImportsAnOperatingSectorAndSimulator() {

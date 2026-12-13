@@ -7,12 +7,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.*
@@ -23,7 +24,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -31,6 +34,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -128,7 +133,7 @@ import java.util.Locale
                                     }
                                 }
                                 if (monthOpen) items(entries, key = Entry::key) { entry ->
-                                    EntryRow(entry) { open(Screen("record", entry)) }
+                                    SavedEntryRow(entry) { open(Screen("record", entry)) }
                                 }
                             }
                         }
@@ -156,6 +161,12 @@ import java.util.Locale
         if (incomplete > 0) Txt("! $incomplete", 12, Modifier.clickable(onClick = onIncomplete).padding(horizontal = 9.dp, vertical = 8.dp),
             bold = true, color = p.warning)
     }
+}
+
+// Keeps simulator and upcoming roster rows compact alongside the saved flight cards.
+@Composable private fun SavedEntryRow(entry: Entry, action: () -> Unit) {
+    if (entry.simulator || entry.raw.optBoolean("provisional")) EntryRow(entry, action)
+    else LogbookFlightCard(entry, action)
 }
 
 @Composable internal fun EntryRow(entry: Entry, action: () -> Unit) {
@@ -255,27 +266,22 @@ import java.util.Locale
         }
         if (actual.details.text("remarks").isNotEmpty()) Panel { PanelTitle("Remarks", "book"); Txt(actual.details.text("remarks")) }
         if (!provisional && !actual.simulator) {
-            ButtonTile("Delete Flight", foreground = p.red, primary = false) {
-                state.message = Message("Delete this flight?",
-                    "This removes it from your logbook, linked devices and Web Access. Later syncs will keep it deleted.",
-                    "plane", "Delete Flight", "Cancel", { state.deleteFlight(actual, close) }, true)
-            }
-        }
-        if (!provisional) Panel {
-            PanelTitle("Entry history", "clock")
-            actual.raw.number("recordedAt")?.instant()?.let { ValueRow("Recorded (UTC)", "${it.day().label()} ${it.clock()}") }
-            val original = state.book.list(if (actual.simulator) "simulatorFlights" else "flights").firstOrNull { it.text("id") == actual.id }
-            if (actual.history.isNotEmpty()) {
-                val old = listOfNotNull(original) + actual.history.dropLast(1).map { it.objectValue("replacement") }
-                old.asReversed().forEach { version ->
-                    val date = (version.number("recordedAt")?.instant()?.day() ?: actual.date)?.label().orEmpty()
-                    OpenRow("Restore earlier version", date, "clock") {
-                        state.message = Message("Restore this version?", "The selected version will become the current entry.", "clock",
-                            "Restore version", "Cancel", { state.restoreEntry(actual, version) {} })
-                    }
+            if (actual.rosterSourceID() != null) {
+                val pending = actual.id in state.book.pendingRosterReplacementIDs()
+                if (pending) Txt("The next roster sync will look for changed flight details.", 13, color = p.muted)
+                ButtonTile(if (pending) "Cancel roster replacement" else "Replace from roster", "sync", primary = false) {
+                    state.setFlightRosterAction(actual, if (pending) FlightRosterAction.CANCELLED else FlightRosterAction.REQUESTED)
                 }
             }
+            ButtonTile("Exclude from logbook", foreground = p.red, primary = false) {
+                state.message = Message("Exclude this flight?",
+                    "The flight will be hidden from your logbook and stay excluded on future roster syncs. To restore it, sync with JLogbook Web and open Excluded flights there.",
+                    "plane", "Exclude flight", "Cancel", {
+                        state.setFlightRosterAction(actual, FlightRosterAction.EXCLUDED, close)
+                    }, true)
+            }
         }
+
     }
 }
 
@@ -329,21 +335,54 @@ import java.util.Locale
     }
 }
 
-@Composable internal fun MatchingScreen(title: String, entries: List<Entry>, open: (Screen) -> Unit, close: () -> Unit) {
+@Composable internal fun MatchingScreen(
+    title: String, entries: List<Entry>, open: (Screen) -> Unit, close: () -> Unit, mapScope: String? = null
+) {
     val p = PaletteNow.current
+    val routeEntries = remember(entries, mapScope) {
+        if (mapScope == null) entries else entries.sortedWith(compareByDescending<Entry> { it.date }.thenByDescending { it.off })
+    }
     Column(Modifier.fillMaxSize().background(p.canvas).navigationBarsPadding()) {
-        ModalHeader(title, "plane", "Done", close)
+        ModalHeader(title, if (mapScope == null) "plane" else "route", "Done", close)
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             item {
-                Panel {
-                    PanelTitle("Matching flights", "chart")
-                    ValueRow("Flights", entries.size.toString())
-                    ValueRow("Block time", hours(entries.sumOf { it.block }) + " h")
+                if (mapScope == null) {
+                    Panel {
+                        PanelTitle("Matching flights", "chart")
+                        ValueRow("Flights", entries.size.toString())
+                        ValueRow("Block time", hours(entries.sumOf { it.block }) + " h")
+                    }
+                } else {
+                    MapRouteTotals(routeEntries, mapScope)
                 }
             }
-            items(entries, key = Entry::key) { entry -> EntryRow(entry) { open(Screen("record", entry)) } }
+            items(routeEntries, key = Entry::key) { entry -> SavedEntryRow(entry) { open(Screen("record", entry)) } }
         }
+    }
+}
+
+@Composable private fun MapRouteTotals(entries: List<Entry>, scope: String) {
+    val palette = PaletteNow.current
+    val minutes = remember(entries) { entries.map(Entry::block) }
+    val total = minutes.sum()
+    Panel(Modifier.padding(bottom = 8.dp), spacing = 12) {
+        PanelTitle("Route totals", "chart")
+        Txt(scope, 13, color = palette.muted)
+        HorizontalDivider(color = palette.border)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Txt(hours(total) + " h", 26, bold = true, color = palette.tint)
+                Txt("Block time", 12, color = palette.muted)
+            }
+            Column(Modifier.weight(1f)) {
+                Txt(String.format(Locale.getDefault(), "%,d", entries.size), 26, bold = true, color = palette.tint)
+                Txt("Flights", 12, color = palette.muted)
+            }
+        }
+        ValueRow("Average block time", hours(if (minutes.isEmpty()) 0 else kotlin.math.round(total.toDouble() / minutes.size).toInt()) + " h")
+        ValueRow("Longest block time", hours(minutes.maxOrNull() ?: 0) + " h")
+        if (entries.any { it.segments.size > 1 }) Txt("Block time covers each full logbook entry.", 12, color = palette.muted)
     }
 }
 
@@ -676,8 +715,10 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
                     instrument = it
                 })
                 if (!simulator) {
-                    ToggleRow("Instrument approach conducted", approached) { approached = it }
-                    if (approached) ApproachPicker(approaches) { approaches = it }
+                    ApproachPicker(approaches, approached) {
+                        approaches = it.joinToString(", ")
+                        approached = it.isNotEmpty()
+                    }
                 }
             }
             if (!simulator) Panel { PanelTitle("Remarks", "book"); Input("Remarks", notes, { notes = it }, multi = true) }
@@ -685,23 +726,63 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
     }
 }
 
-@Composable private fun ApproachPicker(value: String, change: (String) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    val selected = value.split(',').map(String::trim).filter(String::isNotBlank)
-    Box {
-        ButtonTile(selected.joinToString(", ").ifBlank { "Select approaches" }, primary = false) { open = true }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            instrumentApproaches.forEach { procedure ->
-                val checked = selected.any { it.equals(procedure, ignoreCase = true) }
-                DropdownMenuItem(
-                    text = { Txt(procedure) },
-                    leadingIcon = { Checkbox(checked = checked, onCheckedChange = null) },
-                    onClick = {
-                        val revised = if (checked) selected.filterNot { it.equals(procedure, ignoreCase = true) }
-                        else selected + procedure
-                        change(revised.joinToString(", "))
+@Composable private fun ApproachPicker(value: String, conducted: Boolean, change: (List<String>) -> Unit) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    val summary = value.ifBlank { if (conducted) "Type not recorded" else "Select approaches" }
+    OpenRow("Instrument approaches", summary, "filter") {
+        focus.clearFocus()
+        open = true
+    }
+    if (open) {
+        val selected = value.split(',').map { it.trim().uppercase(Locale.ROOT) }.filter(String::isNotEmpty).toSet()
+        InstrumentApproachDialog(selected, close = { open = false }, change = change)
+    }
+}
+
+@Composable private fun InstrumentApproachDialog(selected: Set<String>, close: () -> Unit, change: (List<String>) -> Unit) {
+    val p = PaletteNow.current
+    val shape = RoundedCornerShape(20.dp)
+    val choices = instrumentApproaches + (selected - instrumentApproaches.toSet()).sorted()
+    var selection by rememberSaveable { mutableStateOf(ArrayList(selected)) }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.padding(20.dp).widthIn(max = 440.dp).fillMaxWidth().clip(shape)
+            .background(p.surface).border(1.dp, p.border, shape)) {
+            Row(Modifier.fillMaxWidth().background(p.header).padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Glyph("filter", Color.White, Modifier.size(22.dp))
+                Txt("Instrument approaches", 20, bold = true, color = Color.White)
+            }
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Txt("Select all approaches flown.", 14, color = p.muted)
+                for (pair in choices.chunked(2)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        for (procedure in pair) {
+                            val checked = procedure in selection
+                            val tile = RoundedCornerShape(10.dp)
+                            Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(tile)
+                                .background(if (checked) p.tint.copy(alpha = 0.12f) else p.inset)
+                                .border(1.dp, if (checked) p.tint else p.border, tile)
+                                .toggleable(checked, role = Role.Checkbox) { enabled ->
+                                    selection = ArrayList(if (enabled) selection + procedure else selection - procedure)
+                                }.padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Checkbox(checked, onCheckedChange = null)
+                                Txt(procedure, 15, bold = true)
+                            }
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
-                )
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ButtonTile("Cancel", modifier = Modifier.weight(1f), primary = false, onTap = close)
+                ButtonTile("Done", modifier = Modifier.weight(1f)) {
+                    if (selection.toSet() != selected) change(choices.filter(selection::contains))
+                    close()
+                }
             }
         }
     }

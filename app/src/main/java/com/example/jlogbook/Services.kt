@@ -96,6 +96,7 @@ internal class WebApi(private val transport: Transport = Transport()) {
         val body = request?.toString()?.toByteArray()
         require((body?.size ?: 0) <= maxSnapshot) { "This logbook is too large for web sync." }
         val headers = mutableMapOf("Accept" to "application/json", "User-Agent" to "JLogbook Android/1.0")
+        if (action == "download") headers["X-JLog-Roster-Sync"] = "1"
         credential?.let { headers["X-JLog-Device-Token"] = it }
         body?.let { headers["Content-Type"] = "application/json" }
         val reply = transport.call(portal + "api.php?action=" + action, if (body == null) "GET" else "POST", headers, body, timeout = 90_000)

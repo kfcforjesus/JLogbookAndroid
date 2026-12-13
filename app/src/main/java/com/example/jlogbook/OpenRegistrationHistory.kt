@@ -32,12 +32,12 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
     private val lastLegacyRight = LocalDate.of(2016, 12, 31)
     private val bundledStart = Instant.parse("2023-02-16T00:00:00Z")
 
-    fun acars(entries: List<Entry>, airport: (String) -> String): List<Entry> {
+    fun acars(entries: List<Entry>, airport: (String) -> String, competing: List<Entry> = entries): List<Entry> {
         val pool = entries.filter { entry -> entry.registration.isBlank() && entry.off != null && entry.on != null &&
             entry.origin != entry.destination && entry.off!! < bundledStart && entry.off!!.atOffset(UTC).toLocalDate() >= firstRadio &&
             normalizeNumber(entry.number).matches(Regex("JQ[0-9]{1,4}")) && normalizeNumber(entry.number) == archiveNumber(entry.number) }
         val batches = pool.groupBy { normalizeNumber(it.number) to Math.floorDiv(it.off!!.atOffset(UTC).toLocalDate().toEpochDay(), 90) }
-        val related = entries.groupBy { normalizeNumber(it.number) }
+        val related = competing.groupBy { normalizeNumber(it.number) }
         return searchBatches(batches.entries) { (pair, sectors) ->
             val (code, bucket) = pair
             val before = LocalDate.ofEpochDay(bucket * 90)
@@ -129,8 +129,10 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
             check(row.length() == 11)
             val number = row.optString(4, "").trim().uppercase(Locale.ROOT)
             if (!acceptedNumber.matches(number)) return@mapNotNull null
-            val route = Jsoup.parseBodyFragment(row.optString(10, "")).selectFirst("span")?.text()
-                ?.takeIf { it.matches(Regex("[A-Z0-9]{3,4}")) } ?: return@mapNotNull null
+            val ports = Jsoup.parseBodyFragment(row.optString(10, "")).select("span").map { it.text() }
+            val validAirport = Regex("[A-Z0-9]{3,4}")
+            val origin = ports.firstOrNull()?.takeIf(validAirport::matches) ?: return@mapNotNull null
+            val destination = ports.getOrNull(1)?.takeIf(validAirport::matches).orEmpty()
             val first = runCatching { LocalDateTime.parse(row.getString(2), localStamp).atZone(sydney) }.getOrNull()
                 ?: return@mapNotNull null
             val last = runCatching { LocalDateTime.parse(row.getString(3), localStamp).atZone(sydney) }.getOrNull()
@@ -138,7 +140,8 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
             if (first.toLocalDate() != day || last < first) return@mapNotNull null
             val tail = registration(row.optString(1, ""))
             if (tail.isBlank() || tail.equals("null", true)) return@mapNotNull null
-            Movement(archiveNumber(number), tail, first.toInstant(), last.toInstant(), route, "")
+            Movement(archiveNumber(number), tail, first.toInstant(), last.toInstant(), origin, destination,
+                partialTrack = destination.isNotBlank())
         }
     }
 

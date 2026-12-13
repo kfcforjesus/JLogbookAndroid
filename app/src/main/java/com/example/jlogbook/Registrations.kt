@@ -21,7 +21,8 @@ import kotlin.math.sqrt
 
 internal data class Movement(val number: String, val registration: String, val departure: Instant, val arrival: Instant?,
                              val origin: String, val destination: String, val requiresArrival: Boolean = false,
-                             val from: TrackPoint? = null, val to: TrackPoint? = null)
+                             val from: TrackPoint? = null, val to: TrackPoint? = null,
+                             val partialTrack: Boolean = false)
 
 internal data class TrackPoint(val coordinates: List<Double>) {
     fun near(airport: JSONObject, radius: Double): Boolean {
@@ -125,16 +126,38 @@ private fun parseMovementInstant(stamp: Any?): Instant? = when (stamp) {
 internal class RegistrationLookup(context: Context, private val transport: Transport = Transport()) {
     private val airportLocations = JSONObject(context.assets.open("airport-locations.json").bufferedReader().use { it.readText() })
     private val zones = JSONObject(context.assets.open("airport-zones.json").bufferedReader().use { it.readText() })
-    private val airportsByICAO = airportLocations.keys().asSequence().map { airportLocations.getJSONObject(it) }
-        .associateBy { it.text("icao") }
+    private val iataByICAO = airportLocations.keys().asSequence()
+        .associateBy { airportLocations.getJSONObject(it).text("icao") }
     private val assets = context.assets
     private val publicSources = OpenRegistrationHistory(context, transport)
     private val archiveFiles by lazy { assets.list("registration-history").orEmpty().toSet() }
     fun airport(code: String) = airportLocations.objectValue(code).text("icao").ifBlank { code }
-    private fun position(code: String) = airportLocations.optJSONObject(code) ?: airportsByICAO[code] ?: JSONObject()
+    private fun position(code: String) = airportLocations.objectValue(iataByICAO[code] ?: code)
 
     fun historical(entries: List<Entry>, archive: List<Movement>, missing: List<Entry> = entries): List<Entry> =
         local(entries, archive + bundledEvidence(missing))
+
+    // Uses the printed CWP date when available and the departure port’s civil date for other entries.
+    fun rosterDate(entry: Entry): LocalDate? {
+        val source = entry.rosterSourceID() ?: entry.id
+        if (source.count { it == '|' } == 4) {
+            source.substringBefore('|').toLongOrNull()?.let {
+                runCatching { LocalDate.ofEpochDay(it) }.getOrNull()?.let { day -> return day }
+            }
+        }
+        val zone = zones.text(iataByICAO[entry.origin] ?: entry.origin)
+            .takeIf(String::isNotBlank)?.let(ZoneId::of) ?: ZoneId.of("Australia/Melbourne")
+        return entry.off?.atZone(zone)?.toLocalDate() ?: entry.date
+    }
+
+    // Checks new sectors and retries saved sectors inside the roster dates being downloaded.
+    fun rosterImport(saved: List<Entry>, archive: List<Movement>, incoming: List<Entry>, coveredDays: Set<LocalDate>,
+                     now: Instant = Instant.now()): List<Entry> {
+        val savedInScope = saved.filter { !it.simulator && rosterDate(it) in coveredDays }
+        val savedIDs = saved.map(Entry::id).toSet()
+        val newFlights = incoming.filterNot { it.id in savedIDs }
+        return matchArchives(saved + newFlights, archive, newFlights + savedInScope, automatic = true, now = now)
+    }
 
     private fun bundledEvidence(entries: List<Entry>): List<Movement> {
         val candidates = entries.filter { !it.simulator && it.registration.isBlank() && it.on != null && it.off != null }
@@ -165,6 +188,17 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
         val end = sector.on
         val origin = airport(sector.origin)
         val destination = airport(sector.destination)
+        if (movement.partialTrack) {
+            val last = movement.arrival ?: return false
+            if (end == null || last <= movement.departure || last > Instant.now() ||
+                movement.departure > end || last < start || origin == destination ||
+                airport(movement.origin) != origin || airport(movement.destination) != destination) return false
+
+            // A receiver can first hear an inbound aircraft long after off-block.
+            val heardNearDeparture = movement.departure.epochSecond - start.epochSecond in -600..1800
+            val heardNearArrival = last.epochSecond - end.epochSecond in -1800..600
+            return heardNearDeparture || heardNearArrival
+        }
         val startsOnTime = movement.departure.epochSecond - start.epochSecond in -300..1800
         val endsOnTime = end != null && movement.arrival?.let { it > movement.departure &&
             it.epochSecond - end.epochSecond in -1800..600 } == true
@@ -188,12 +222,11 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
             (first.on == null || second.on == null || abs(first.on!!.epochSecond - second.on!!.epochSecond) <= 10 * 60)
     }
 
-    fun local(entries: List<Entry>, archive: List<Movement>): List<Entry> {
+    private fun directlyMatched(entries: List<Entry>, archive: List<Movement>): List<Entry> {
         val index = archive.groupBy { normalizeNumber(it.number) }
         val sectors = entries.filterNot(Entry::simulator)
         val byNumber = sectors.groupBy { normalizeNumber(it.number) }
-        val originalById = sectors.associateBy(Entry::id)
-        val found = sectors.filter { it.registration.isBlank() }.mapNotNull { flight ->
+        return sectors.filter { it.registration.isBlank() }.mapNotNull { flight ->
             val number = normalizeNumber(flight.number)
             val eligible = index[number].orEmpty().filter { movement ->
                 matches(flight, movement) && byNumber[number].orEmpty().none { other ->
@@ -202,25 +235,53 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
             }
             val exact = eligible.filter { it.number == archiveNumber(flight.number) }
             exact.ifEmpty { eligible }.map(Movement::registration).distinct().singleOrNull()?.let { setRegistration(flight, it) }
-        }.associateBy(Entry::id)
-        val updated = sectors.map { found[it.id] ?: it }
-        return inferRegistrations(updated, emptyList()).filter { inferred ->
-            inferred.registration.isNotBlank() && originalById[inferred.id]?.registration.isNullOrBlank()
-        }.map { setRegistration(it, it.registration) }
+        }
     }
 
-    fun openArchive(entries: List<Entry>, localArchive: List<Movement>): List<Entry> {
-        val offline = historical(entries, localArchive)
-        fun adjusted(matches: List<Entry>): List<Entry> {
-            val byId = matches.associateBy(Entry::id)
-            return entries.map { byId[it.id] ?: it }
+    fun local(entries: List<Entry>, archive: List<Movement>): List<Entry> {
+        val directs = directlyMatched(entries, archive).associateBy(Entry::id)
+        val updated = entries.filterNot(Entry::simulator).map { directs[it.id] ?: it }
+        val missing = entries.filter { it.registration.isBlank() }.map(Entry::id).toSet()
+        return inferRegistrations(updated, emptyList()).filter { it.registration.isNotBlank() && it.id in missing }
+            .map { setRegistration(it, it.registration) }
+    }
+
+    fun openArchive(entries: List<Entry>, localArchive: List<Movement>): List<Entry> =
+        matchArchives(entries, localArchive, entries, automatic = false, now = Instant.now())
+
+    // Applies stronger movement evidence first and avoids guessing a tail from a turnaround on automatic sync.
+    private fun matchArchives(entries: List<Entry>, localArchive: List<Movement>, wanted: List<Entry>,
+                              automatic: Boolean, now: Instant): List<Entry> {
+        val original = entries.filterNot(Entry::simulator).distinctBy(Entry::id)
+        val flights = original.associateBy(Entry::id).toMutableMap()
+        val targetIDs = wanted.map(Entry::id).toSet()
+        fun missing() = flights.values.filter {
+            it.id in targetIDs && it.registration.isBlank() && it.off != null && it.on?.let { end -> end <= now } == true
         }
-        val archiveMatches = local(adjusted(offline), trackEvidence(adjusted(offline)))
-        val confirmed = offline + archiveMatches
-        val radioMatches = publicSources.acars(adjusted(confirmed), ::airport)
-        val updated = adjusted(confirmed + radioMatches)
-        val sydney = local(updated, publicSources.sixteenRight(updated))
-        return (confirmed + radioMatches + sydney).distinctBy(Entry::id)
+        fun mark(matches: List<Entry>) {
+            matches.forEach { if (it.id in targetIDs && flights[it.id]?.registration.isNullOrBlank()) flights[it.id] = it }
+        }
+        val candidates = missing()
+        if (candidates.isEmpty()) return emptyList()
+        mark(directlyMatched(flights.values.toList(), localArchive + bundledEvidence(candidates)))
+
+        val tracks = trackEvidence(missing())
+            .filter { !automatic || (it.destination.isNotBlank() && (it.origin.isNotBlank() || it.from != null)) }
+        mark(directlyMatched(flights.values.toList(), tracks))
+
+        val regional = missing().filter { airport(it.origin) == "YSSY" || airport(it.destination) == "YSSY" }
+        val sydney = publicSources.sixteenRight(regional)
+            .filter { !automatic || it.partialTrack }
+        mark(directlyMatched(flights.values.toList(), sydney))
+
+        val radio = missing().filter { !automatic || it.off!!.day().year < 2023 }
+        val reports = publicSources.acars(radio, ::airport, competing = flights.values.toList())
+        mark(reports)
+
+        if (!automatic) mark(inferRegistrations(flights.values.toList(), emptyList()).filter { it.registration.isNotBlank() })
+        return original.mapNotNull {
+            flights[it.id]?.takeIf { updated -> it.registration.isBlank() && updated.registration.isNotBlank() }
+        }
     }
 
     private fun trackEvidence(entries: List<Entry>): List<Movement> {
@@ -288,7 +349,11 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
                 limit = 1_000_000, timeout = 20_000)
             check(response.status == 200)
             val page = response.document()
-            records += indexedMovements(page.getJSONArray("flights"), numbers)
+            records += indexedMovements(page.getJSONArray("flights"), numbers).map { track ->
+                if (track.origin.isNotBlank() && track.destination.isNotBlank() && track.arrival != null && !track.requiresArrival) {
+                    track.copy(partialTrack = true)
+                } else track
+            }
             val cursor = page.text("cursor")
             if (cursor.isBlank()) return records
             check(cursor.length < 2048 && cursors.add(cursor))
@@ -351,6 +416,31 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
         return results
     }
 }
+
+// Applies a match only to the same current sector and keeps any existing pilot correction authoritative.
+internal fun applyRegistrationMatches(book: JSONObject, matches: List<Entry>): Pair<JSONObject, Int> {
+    if (matches.isEmpty()) return book to 0
+    val byID = matches.filter { !it.simulator && it.registration.isNotBlank() }.groupBy(Entry::id)
+    val amended = book.copy()
+    val corrections = amended.getJSONArray("flightCorrections")
+    var count = 0
+    for (flight in effectiveEntries(book)) {
+        if (flight.simulator || flight.registration.isNotBlank()) continue
+        val candidates = byID[flight.id].orEmpty().filter { match -> sameRegistrationSector(flight, match) }
+        val registration = candidates.map(Entry::registration).distinct().singleOrNull() ?: continue
+        val replacement = setRegistration(flight, registration)
+        corrections.put(correction(replacement.raw, "Matched aircraft registration.", userEdited = flight.edited))
+        count++
+    }
+    return amended to count
+}
+
+// Distinguishes the exact saved sector from a changed draft or another use of the same flight number.
+internal fun sameRegistrationSector(first: Entry, second: Entry): Boolean =
+    !first.simulator && !second.simulator && first.id == second.id &&
+        normalizeNumber(first.number) == normalizeNumber(second.number) && first.origin == second.origin &&
+        first.destination == second.destination && first.off == second.off && first.on == second.on &&
+        first.type == second.type
 
 internal fun setRegistration(entry: Entry, value: String): Entry {
     val raw = entry.raw.copy().put("registration", value)

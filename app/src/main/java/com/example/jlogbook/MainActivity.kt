@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -162,11 +163,11 @@ class MainActivity : ComponentActivity() {
 
 internal data class Screen(
     val name: String, val entry: Entry? = null, val entries: List<Entry> = emptyList(),
-    val title: String = "", val data: JSONObject? = null
+    val title: String = "", val data: JSONObject? = null, val mapScope: String? = null
 )
 
-private val tabs = listOf("Logbook", "Totals", "Graphs", "Profile", "Settings")
-private val tabIcons = listOf("book", "table", "chart", "profile", "settings")
+private val tabs = listOf("Logbook", "Totals", "Graphs", "Map", "Profile", "Settings")
+private val tabIcons = listOf("book", "table", "chart", "map", "profile", "settings")
 
 @Composable private fun LogbookApp(state: LogbookState, activity: MainActivity, visible: Boolean) {
     var tab by rememberSaveable { mutableStateOf("Logbook") }
@@ -246,11 +247,11 @@ private val tabIcons = listOf("book", "table", "chart", "profile", "settings")
         }
     }
 
+    val showHome = !subscriptionRequired && (current == null || stack.firstOrNull()?.name == "map-route")
     Box(Modifier.fillMaxSize().background(p.canvas)) {
-        Column(Modifier.fillMaxSize()) {
-            if (subscriptionRequired && current?.name !in setOf("pair", "web-recovery", "conflicts", "subscription")) {
-                SubscriptionScreen(state, subscriptions, ::open)
-            } else if (current == null) {
+        if (showHome) {
+            val accessibility = if (current == null) Modifier else Modifier.clearAndSetSemantics { }
+            Column(Modifier.fillMaxSize().then(accessibility)) {
                 PhoneHeader(tab, state.night, state::setNight,
                     import = { requireProfile { open(Screen("files-import")) } },
                     add = { requireProfile { open(Screen("flight")) } }, sync = ::sync)
@@ -260,15 +261,21 @@ private val tabIcons = listOf("book", "table", "chart", "profile", "settings")
                             "Logbook" -> LogbookScreen(state, ::open)
                             "Totals" -> TotalsScreen(state, ::open)
                             "Graphs" -> GraphsScreen(state, ::open)
+                            "Map" -> FlightMapScreen(state.entries, state.night, covered = current != null, open = ::open)
                             "Profile" -> ProfileScreen(state, ::open)
                             "Settings" -> SettingsScreen(state, ::open, subscriptions.enabled)
                         }
                     }
                 }
                 BottomTabs(tab) { tab = it }
-            } else if (current.name == "sync" && state.revision != null) {
+            }
+        }
+        if (!showHome || current != null) Column(Modifier.fillMaxSize().background(p.canvas)) {
+            if (subscriptionRequired && current?.name !in setOf("pair", "web-recovery", "conflicts", "subscription")) {
+                SubscriptionScreen(state, subscriptions, ::open)
+            } else if (current?.name == "sync" && state.revision != null) {
                 RevisionScreen(requireNotNull(state.revision), state::clearRevision) { activity.openWebsite(cwpRevisionPage) }
-            } else {
+            } else if (current != null) {
                 key(current) {
                     val close = {
                         if (current.name == "import-review") state.importReview = null
@@ -280,6 +287,7 @@ private val tabIcons = listOf("book", "table", "chart", "profile", "settings")
                         "record" -> EntryDetail(state, requireNotNull(current.entry), ::open, close)
                         "duplicates" -> DuplicateFlightReview(state, close)
                         "matches" -> MatchingScreen(current.title, current.entries, ::open, close)
+                        "map-route" -> MatchingScreen(current.title, current.entries, ::open, close, current.mapScope)
                         "pilot", "career" -> ProfileEditor(state, current.name == "career", close)
                         "sync" -> RosterSyncScreen(state, activity, close)
                         "files-import" -> ImportScreen(state, activity, engine, close)

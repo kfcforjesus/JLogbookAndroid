@@ -83,7 +83,7 @@ internal val Font = FontFamily.SansSerif
 
 @Composable internal fun Glyph(symbol: String, color: Color, modifier: Modifier = Modifier.size(20.dp)) {
     val known = symbol in setOf("book", "table", "chart", "profile", "settings", "sun", "plus", "down", "import",
-        "plane", "next", "back", "search", "calendar", "check", "clock", "route", "crew", "globe", "backup", "close", "filter", "sim", "devices", "sync", "download-doc")
+        "plane", "next", "back", "search", "calendar", "check", "clock", "route", "map", "crew", "globe", "backup", "close", "filter", "sim", "devices", "sync", "download-doc")
     if (!known) {
         Box(modifier, contentAlignment = Alignment.Center) { Txt(symbol, 17, bold = true, color = color, lines = 1) }
         return
@@ -142,6 +142,7 @@ internal val Font = FontFamily.SansSerif
                 "check" -> path(5f to 12f, 10f to 17f, 20f to 7f)
                 "clock" -> { circle(12f,12f,9f); path(12f to 6f, 12f to 12f, 16f to 14f) }
                 "route" -> { circle(5f,16f,2f); circle(19f,7f,2f); path(7f to 16f, 12f to 16f, 12f to 7f, 17f to 7f) }
+                "map" -> { path(3f to 6f, 9f to 3f, 15f to 6f, 21f to 3f, 21f to 18f, 15f to 21f, 9f to 18f, 3f to 21f, 3f to 6f); line(9f,3f,9f,18f); line(15f,6f,15f,21f) }
                 "crew" -> { circle(8f,8f,3f); circle(17f,9f,2.5f); drawArc(color, 180f, 180f, false, Offset(2f,13f), Size(12f,9f), style = Stroke(sw)); drawArc(color, 240f,120f,false, Offset(12f,14f),Size(11f,8f),style=Stroke(sw)) }
                 "globe" -> { circle(12f,12f,9f); drawOval(color, Offset(8f,3f), Size(8f,18f),style=Stroke(sw)); line(3f,12f,21f,12f) }
                 "backup" -> { rect(3f,7f,18f,13f); line(3f,15f,21f,15f); circle(17f,17.5f,0.7f) }

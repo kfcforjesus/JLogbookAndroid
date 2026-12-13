@@ -145,7 +145,7 @@ internal fun reidentifyWebEntries(local: JSONObject, remote: JSONObject, airport
         val corrections = if (simulator) "simulatorCorrections" else "flightCorrections"
         val entries = local.list(collection)
         val aliases = if (simulator) webEntryAliases(entries, remote.list(collection), true, airport)
-        else syncFlightAliases(entries, remote.list(collection), local.deletedFlightIDs() + remote.deletedFlightIDs(), airport)
+        else syncFlightAliases(entries, remote.list(collection), local.excludedFlightIDs() + remote.excludedFlightIDs(), airport)
         if (!simulator) flightAliases = aliases
         if (aliases.isEmpty()) continue
         fun reidentify(entry: JSONObject) = aliases[entry.text("id")]?.let { entry.copy().put("id", it) } ?: entry

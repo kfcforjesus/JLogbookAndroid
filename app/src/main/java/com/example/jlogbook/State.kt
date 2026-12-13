@@ -212,7 +212,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     }
 
     fun saveEntry(entry: Entry, onDone: () -> Unit) = save("Save entry") {
-        require(entry.simulator || entry.id !in book.deletedFlightIDs()) { "This flight was deleted on another device." }
+        require(entry.simulator || entry.id !in book.excludedFlightIDs()) { "This flight was deleted on another device." }
         commit(editBook(book, listOf(entry), updateExisting = true, userEdited = true))
         toast = if (entry.simulator) "Simulator session saved" else "Flight saved"
         onDone()
@@ -226,18 +226,23 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         onDone()
     }
 
-    fun deleteFlight(entry: Entry, onDone: () -> Unit) = save("Delete flight") {
-        require(!entry.simulator)
-        val deleted = book.deletedFlightIDs() + entry.id + listOf(entry.details.text("cwpSourceFlightID")).filter(String::isNotBlank)
-        commit(book.copy().put("deletedFlightIDs", JSONArray(deleted.sorted())))
-        toast = "Flight deleted"
+    fun setFlightRosterAction(entry: Entry, action: FlightRosterAction, onDone: () -> Unit = {}) = save("Flight actions") {
+        require(!entry.simulator && entries.any { it.id == entry.id && it.raw.same(entry.raw) }) {
+            "This flight changed. Reopen it to continue."
+        }
+        require(action != FlightRosterAction.REQUESTED || entry.rosterSourceID() != null)
+        commit(recordFlightRosterAction(book, entry, action))
+        toast = action.reason
         onDone()
     }
 
-    fun restoreEntry(entry: Entry, old: JSONObject, onDone: () -> Unit) = save("Restore entry") {
-        commit(editBook(book, listOf(Entry(entry.simulator, old)), updateExisting = true, userEdited = true))
-        toast = "Earlier entry restored"
-        onDone()
+    fun acceptRosterReplacement(candidate: RosterReplacement) = save("Replace from roster") {
+        require(candidate.saved.id in book.pendingRosterReplacementIDs() &&
+            entries.any { it.id == candidate.saved.id && it.raw.same(candidate.saved.raw) }) {
+            "This flight changed. Download the roster again."
+        }
+        commit(recordFlightRosterAction(book, candidate.replacement(), FlightRosterAction.REPLACED))
+        toast = "Flight replaced from roster"
     }
 
     fun saveProfile(details: JSONObject, onDone: () -> Unit) = save("Pilot profile") {
@@ -782,8 +787,17 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
             val pass = password.ifBlank { saved?.takeIf { it.text("username") == account }?.text("password").orEmpty() }
             require(account.isNotBlank() && pass.isNotEmpty()) { "Enter your CWP staff number and password." }
             try {
+                val pending = book.pendingRosterReplacementIDs()
+                val requestedFrom = if (pending.isEmpty() || range == CwpRange.ALL) null else entries.asSequence()
+                    .filter { it.id in pending }.mapNotNull { entry ->
+                        entry.rosterSourceID()?.substringBefore('|')?.toLongOrNull()?.let {
+                            runCatching { LocalDate.ofEpochDay(it).withDayOfMonth(1) }.getOrNull()
+                        }
+                    }.minOrNull()
+                val effectiveRange = if (requestedFrom == null) range else CwpRange.FROM
+                val effectiveFrom = listOfNotNull(requestedFrom, from.takeIf { range == CwpRange.FROM }).minOrNull()
                 val review = io {
-                    val roster = cwp.download(account, pass, range, from, individually, profile, entries, progress)
+                    val roster = cwp.download(account, pass, effectiveRange, effectiveFrom, individually, profile, entries, progress)
                     progress(RosterSyncProgress.Matching)
                     registrationReview(roster, entries)
                 }
@@ -812,9 +826,12 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
 
     fun saveImport(review: ImportReview, selected: Set<String>, onDone: () -> Unit) = save("Import logbook") {
         val imported = review.entries.filter { it.key in selected }
-        val existing = entries.associateBy(Entry::id)
-        val corrections = review.links.mapNotNull { link -> existing[link.savedID]?.let { applyRosterLink(it, link.source, regoLookup::airport) } }
-        val next = editBook(editBook(book, imported, updateExisting = false), corrections, updateExisting = true)
+        val (withRegistrations, registrationCount) = applyRegistrationMatches(book, review.registrationMatches)
+        val existing = effectiveEntries(withRegistrations).associateBy(Entry::id)
+        val corrections = review.links.mapNotNull { link ->
+            existing[link.savedID]?.let { applyRosterLink(it, link.source, regoLookup::airport) }
+        }
+        val next = editBook(editBook(withRegistrations, imported, updateExisting = false), corrections, updateExisting = true)
         if (review.days.isNotEmpty()) {
             val merged = mergeRosterDays(book.objectValue("roster").list("days"), review.days)
             next.put("roster", json("days" to JSONArray(merged)))
@@ -822,7 +839,11 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         review.opening?.let { next.put("openingBalance", mergeOpeningBalances(book.optJSONObject("openingBalance"), it)) }
         commit(next)
         importReview = null
-        toast = "${imported.size} entr${if (imported.size == 1) "y" else "ies"} saved"
+        toast = if (registrationCount == 0) {
+            "${imported.size} entr${if (imported.size == 1) "y" else "ies"} saved"
+        } else {
+            "${imported.size} new entries saved · $registrationCount registrations filled"
+        }
         onDone()
     }
 
@@ -872,11 +893,34 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
 
     private fun registrationReview(review: ImportReview, existing: List<Entry>): ImportReview {
         val archive = registrationArchive()
-        val matches = regoLookup.historical(existing + review.entries, archive, review.entries).associateBy(Entry::id)
-        val deleted = book.deletedFlightIDs()
-        val previous = existing + effectiveEntries(book, includeDeleted = true).filter { !it.simulator && it.id in deleted }
-        return reconcileRosterImports(review.copy(entries = review.entries.filterNot { !it.simulator && it.id in deleted }
-            .map { matches[it.id] ?: it }), previous, regoLookup::airport)
+        val excluded = book.excludedFlightIDs()
+        val previous = existing + effectiveEntries(book, includeDeleted = true).filter { !it.simulator && it.id in excluded }
+        val existingByID = existing.filterNot(Entry::simulator).associateBy(Entry::id)
+        val eligible = review.entries.filterNot { !it.simulator && it.id in excluded }
+        val verified = eligible.map { incoming ->
+            val saved = existingByID[incoming.id]
+            if (saved != null && incoming.registration.isBlank() && saved.registration.isNotBlank() &&
+                sameRegistrationSector(incoming, saved)) setRegistration(incoming, saved.registration) else incoming
+        }
+        val coveredDays = review.coveredRosterDates
+        val matches = regoLookup.rosterImport(existing, archive, verified, coveredDays).associateBy(Entry::id)
+        val available = verified.map { source ->
+            val match = matches[source.id]
+            if (match != null && sameRegistrationSector(source, match)) setRegistration(source, match.registration) else source
+        }
+        val sources = available.filterNot(Entry::simulator).groupBy(Entry::id)
+        val pending = book.pendingRosterReplacementIDs()
+        val candidates = existing.filter { !it.simulator && it.id in pending }.mapNotNull { saved ->
+            val source = saved.rosterSourceID()?.let { sources[it]?.singleOrNull() } ?: return@mapNotNull null
+            if (source.off == saved.off && source.on == saved.on && (source.type.isBlank() || source.type == saved.type)) null
+            else RosterReplacement(saved, source)
+        }
+        val result = reconcileRosterImports(review.copy(entries = available), previous, regoLookup::airport)
+        return result.copy(
+            links = result.links.filter { link -> existingByID[link.savedID]?.let(regoLookup::rosterDate) in coveredDays },
+            rosterReplacements = candidates,
+            registrationMatches = matches.values.filter { it.id in existingByID }
+        )
     }
 
     fun hasFlightAwareKey() = loadSecret("flightaware") != null
@@ -889,12 +933,9 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     }
 
     fun saveRegistrations(matches: List<Entry>) = save("Save registration matches") {
-        val byID = matches.associateBy(Entry::id)
-        val current = entries.filter { it.registration.isBlank() && it.id in byID }.map {
-            setRegistration(it, byID.getValue(it.id).registration)
-        }
-        commit(editBook(book, current, updateExisting = true))
-        toast = "${current.size} registrations saved"
+        val (updated, count) = applyRegistrationMatches(book, matches)
+        if (count > 0) commit(updated)
+        toast = "$count registrations saved"
     }
 
     fun replaceWithEmpty() = save("Reset logbook") {
