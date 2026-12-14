@@ -26,7 +26,9 @@ internal data class ImportReview(
     val links: List<RosterLink> = emptyList(),
     val rosterReplacements: List<RosterReplacement> = emptyList(),
     val registrationMatches: List<Entry> = emptyList(),
-    val coveredRosterDates: Set<LocalDate> = emptySet()
+    val coveredRosterDates: Set<LocalDate> = emptySet(),
+    val rosterFlightCount: Int = 0,
+    val rosterRegistrationsMatched: Int = 0
 )
 
 internal class LocalInterchange(private val context: Context) {

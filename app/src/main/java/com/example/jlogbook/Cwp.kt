@@ -124,6 +124,10 @@ private fun plain(html: String) = Jsoup.parse(html).text()
 private fun attributes(tag: String): Map<String, String> = Regex("""([\w:$-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
     .findAll(tag).associate { hit -> hit.groupValues[1].lowercase() to plain(hit.groupValues.drop(2).firstOrNull(String::isNotEmpty).orEmpty()) }
 
+internal fun operatingRosterFlight(activity: JSONObject): Boolean =
+    activity.text("code").matches(Regex("JQ[0-9]{1,4}[A-Z]?")) &&
+        activity.text("designator").split(Regex("[^A-Z]+")).none { it in setOf("P", "D", "U") }
+
 internal class CwpService(private val context: Context, private val transport: Transport = Transport()) {
     private val login = "/CWP_WA/CWPLogin.aspx"
     private val reports = "/CWP_WA/CWP_Reports.aspx"
@@ -386,7 +390,7 @@ internal class CwpService(private val context: Context, private val transport: T
                         imported += Entry(true, json("id" to id, "start" to day.apple(), "dateOnly" to true, "loggedMinutes" to 240,
                             "aircraftType" to type, "activity" to title, "location" to location, "pilotTimes" to time, "rosterDutyCode" to row.code))
                     }
-                } else if (row.code.matches(Regex("JQ[0-9]{1,4}[A-Z]?")) && flags.none { it in listOf("P", "D", "U") }) {
+                } else if (operatingRosterFlight(archive)) {
                     val key = "${day.toEpochDay()}|${row.code}|${row.origin}|${row.destination}"
                     val id = "$key|${activityCounts.merge(key, 1, Int::plus)!! - 1}"
                     val listing = crew[day.format(rosterDateFormat).uppercase(Locale.ROOT) + "/" + row.code]?.distinct()?.singleOrNull()
@@ -425,6 +429,8 @@ internal class CwpService(private val context: Context, private val transport: T
         val warnings = if (omitted > 0) listOf("$omitted completed sectors couldn’t be read from the PDF.") else emptyList()
         return ImportReview(imported, warnings, duplicates, days, roster = true, coveredRosterDates = coveredRosterDates)
     }
+
+    fun isSimulatorDuty(code: String) = simCodes.has(code)
 
     private fun zone(airport: String) = zones.text(airport).takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() }
 
@@ -670,7 +676,7 @@ internal fun fleetType(profile: JSONObject, day: LocalDate): String {
 
 internal fun inferRegistrations(incoming: List<Entry>, saved: List<Entry>): List<Entry> {
     val hubs = setOf("CNS", "BNE", "OOL", "SYD", "MEL", "PER", "ADL", "YBCS", "YBBN", "YBCG", "YSSY", "YMML", "YPPH", "YPAD")
-    val rows = (saved + incoming).filter { !it.simulator && it.off != null && it.on != null }
+    val rows = (saved + incoming).filter { !it.simulator && !isReturnToGate(it.number) && it.off != null && it.on != null }
         .distinctBy { it.id }.groupBy { it.id.substringBefore('|').toLongOrNull() ?: it.date?.toEpochDay() }
     val inferred = mutableMapOf<String, String>()
     for (group in rows.values) {

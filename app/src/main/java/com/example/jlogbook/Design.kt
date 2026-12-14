@@ -82,8 +82,8 @@ internal val Font = FontFamily.SansSerif
         fontSize = size.sp, lineHeight = (size * 1.25).sp))
 
 @Composable internal fun Glyph(symbol: String, color: Color, modifier: Modifier = Modifier.size(20.dp)) {
-    val known = symbol in setOf("book", "table", "chart", "profile", "settings", "sun", "plus", "down", "import",
-        "plane", "next", "back", "search", "calendar", "check", "clock", "route", "map", "crew", "globe", "backup", "close", "filter", "sim", "devices", "sync", "download-doc")
+    val known = symbol in setOf("book", "table", "chart", "bars", "profile", "settings", "sun", "plus", "down", "import",
+        "plane", "next", "back", "search", "calendar", "check", "clock", "route", "map", "crew", "globe", "backup", "close", "filter", "sim", "devices", "sync", "download-doc", "shield")
     if (!known) {
         Box(modifier, contentAlignment = Alignment.Center) { Txt(symbol, 17, bold = true, color = color, lines = 1) }
         return
@@ -103,6 +103,8 @@ internal val Font = FontFamily.SansSerif
             when (symbol) {
                 "book" -> { rect(5f,3f,14f,18f); line(8f,3f,8f,21f); line(8f,17f,19f,17f) }
                 "table" -> { rect(3f,5f,18f,14f); line(3f,10f,21f,10f); line(3f,14f,21f,14f); line(12f,5f,12f,19f) }
+                "shield" -> path(12f to 3f, 20f to 6f, 19f to 14f, 16f to 18f, 12f to 21f, 8f to 18f, 5f to 14f, 4f to 6f, 12f to 3f)
+                "bars" -> { path(5f to 19f, 5f to 12f); path(12f to 19f, 12f to 5f); path(19f to 19f, 19f to 9f) }
                 "chart" -> { path(4f to 4f, 4f to 20f, 21f to 20f); path(7f to 15f, 11f to 10f, 15f to 13f, 20f to 7f) }
                 "profile" -> { circle(12f,12f,9f); circle(12f,9f,2.6f); drawArc(color, 205f, 130f, false, Offset(6f,13f), Size(12f,8f), style = Stroke(sw)) }
                 "settings" -> { circle(12f,12f,3f); circle(12f,12f,7f); repeat(8) { i ->
@@ -340,13 +342,17 @@ internal val inputTextStyle = TextStyle(fontSize = 15.sp, fontFamily = Font)
         verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
 }
 
-@Composable internal fun ModalHeader(title: String, symbol: String, back: String = "Cancel", onBack: () -> Unit) {
+@Composable internal fun ModalHeader(title: String, symbol: String, back: String = "Cancel", onBack: () -> Unit, subtitle: String? = null) {
     val p = PaletteNow.current
     Row(Modifier.fillMaxWidth().background(p.header).statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Glyph(symbol, Color.White, Modifier.size(24.dp))
-        Txt(title, 22, Modifier.weight(1f), bold = true, color = Color.White, lines = 2)
-        ButtonTile(back, modifier = Modifier, color = Color.White.copy(alpha = 0.17f), foreground = Color.White, onTap = onBack)
+        Column(Modifier.weight(1f)) {
+            Txt(title, 22, bold = true, color = Color.White, lines = 2)
+            subtitle?.let { Txt(it, 12, color = Color.White.copy(alpha = 0.86f)) }
+        }
+        ButtonTile(back, if (back == "Cancel") "close" else null, modifier = Modifier,
+            color = Color(0xff031f4a).copy(alpha = 0.45f), foreground = Color.White, onTap = onBack)
     }
 }
 

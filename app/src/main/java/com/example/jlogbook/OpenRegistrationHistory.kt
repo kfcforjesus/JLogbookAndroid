@@ -32,13 +32,14 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
     private val lastLegacyRight = LocalDate.of(2016, 12, 31)
     private val bundledStart = Instant.parse("2023-02-16T00:00:00Z")
 
-    fun acars(entries: List<Entry>, airport: (String) -> String, competing: List<Entry> = entries): List<Entry> {
+    fun acars(entries: List<Entry>, airport: (String) -> String, competing: List<Entry> = entries,
+              progress: (List<Entry>, Int, Int) -> Unit = { _, _, _ -> }): List<Entry> {
         val pool = entries.filter { entry -> entry.registration.isBlank() && entry.off != null && entry.on != null &&
             entry.origin != entry.destination && entry.off!! < bundledStart && entry.off!!.atOffset(UTC).toLocalDate() >= firstRadio &&
             normalizeNumber(entry.number).matches(Regex("JQ[0-9]{1,4}")) && normalizeNumber(entry.number) == archiveNumber(entry.number) }
         val batches = pool.groupBy { normalizeNumber(it.number) to Math.floorDiv(it.off!!.atOffset(UTC).toLocalDate().toEpochDay(), 90) }
         val related = competing.groupBy { normalizeNumber(it.number) }
-        return searchBatches(batches.entries) { (pair, sectors) ->
+        return searchBatches(batches.entries, progress) { (pair, sectors) ->
             val (code, bucket) = pair
             val before = LocalDate.ofEpochDay(bucket * 90)
             val after = maxOf(before.plusDays(89), sectors.maxOf { it.on!!.atOffset(UTC).toLocalDate() })
@@ -58,7 +59,7 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
                         }
                 }
                 if (verified.isEmpty() || verified.any {
-                    airport(it.origin) != airport(sector.origin) || airport(it.destination) != airport(sector.destination)
+                    airport(it.origin) != airport(sector.origin)
                 }) null else setRegistration(sector, tail)
             }
         }
@@ -105,15 +106,18 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
         error("ACARSd returned too many result pages.")
     }
 
-    fun sixteenRight(entries: List<Entry>): List<Movement> {
+    fun sixteenRight(entries: List<Entry>, progress: (Int, Int) -> Unit = { _, _ -> }): List<Movement> {
         val days = entries.filter { !it.simulator && it.registration.isBlank() && it.off != null && it.on != null &&
             normalizeNumber(it.number).matches(Regex("JQ[0-9]{1,4}")) }.flatMap { flight ->
                 val from = flight.off!!.atZone(sydney).toLocalDate()
                 val through = flight.on!!.atZone(sydney).toLocalDate()
                 generateSequence(from) { it.plusDays(1).takeIf { next -> next <= through } }.take(3).toList()
             }.distinct().sortedDescending()
-        return searchBatches(days.filter { it >= firstRightAdsb }) { day -> rightAdsb(day) } +
-            searchBatches(days.filter { it in firstRadio..lastLegacyRight }) { day -> rightAcars(day) }
+        val adsb = days.filter { it >= firstRightAdsb }
+        val acars = days.filter { it in firstRadio..lastLegacyRight }
+        val total = adsb.size + acars.size
+        return searchBatches(adsb, { _, done, _ -> progress(done, total) }) { day -> rightAdsb(day) } +
+            searchBatches(acars, { _, done, _ -> progress(adsb.size + done, total) }) { day -> rightAcars(day) }
     }
 
     private fun rightAdsb(day: LocalDate): List<Movement> {
@@ -160,7 +164,7 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
                 ?: return@mapNotNull null
             val tail = registration(cells[3])
             if (tail.isBlank()) return@mapNotNull null
-            Movement(archiveNumber(cells[5]), tail, timestamp, timestamp, origin, "")
+            Movement(archiveNumber(cells[5]), tail, timestamp, timestamp, origin, "", movementReport = true)
         }
     }
 
@@ -169,14 +173,17 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
 
     private fun freshness(day: LocalDate): Long = if (day >= LocalDate.now(sydney).minusDays(2)) 900_000 else 30 * 86_400_000L
 
-    private fun <T, R> searchBatches(batches: Iterable<T>, load: (T) -> List<R>): List<R> {
+    private fun <T, R> searchBatches(batches: Collection<T>, progress: (List<R>, Int, Int) -> Unit = { _, _, _ -> },
+                                     load: (T) -> List<R>): List<R> {
         val results = mutableListOf<R>()
         var failures = 0
         for ((index, batch) in batches.withIndex()) {
             if (Thread.currentThread().isInterrupted) throw CancellationException()
             if (index > 0) Thread.sleep(350)
             try {
-                results += load(batch)
+                val found = load(batch)
+                results += found
+                progress(found, index + 1, batches.size)
                 failures = 0
             } catch (error: CancellationException) {
                 throw error

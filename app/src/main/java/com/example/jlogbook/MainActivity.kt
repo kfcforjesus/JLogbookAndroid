@@ -163,11 +163,11 @@ class MainActivity : ComponentActivity() {
 
 internal data class Screen(
     val name: String, val entry: Entry? = null, val entries: List<Entry> = emptyList(),
-    val title: String = "", val data: JSONObject? = null, val mapScope: String? = null
+    val title: String = "", val data: JSONObject? = null, val mapScope: String? = null, val mapAirports: String? = null
 )
 
-private val tabs = listOf("Logbook", "Totals", "Graphs", "Map", "Profile", "Settings")
-private val tabIcons = listOf("book", "table", "chart", "map", "profile", "settings")
+private val tabs = listOf("Logbook", "Totals", "Data", "Map", "Profile", "Settings")
+private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settings")
 
 @Composable private fun LogbookApp(state: LogbookState, activity: MainActivity, visible: Boolean) {
     var tab by rememberSaveable { mutableStateOf("Logbook") }
@@ -176,6 +176,8 @@ private val tabIcons = listOf("book", "table", "chart", "map", "profile", "setti
     val subscriptionScope = rememberCoroutineScope()
     val subscriptions = remember(activity, state) { AndroidSubscription(activity, state, subscriptionScope) }
     val current = stack.lastOrNull()
+    val introducing = state.introductionStep < firstLogbookImportStep
+    val firstImport = state.introductionStep == firstLogbookImportStep
     val subscriptionRequired = !BuildConfig.DEBUG && !subscriptions.active
     val afterLink = if (subscriptionRequired) "subscription" else null
     val p = PaletteNow.current
@@ -188,6 +190,7 @@ private val tabIcons = listOf("book", "table", "chart", "map", "profile", "setti
     fun finishImport() {
         stack = if (stack.lastOrNull()?.name == "import-review") stack.dropLast(1) else stack
         if (stack.lastOrNull()?.name in listOf("sync", "files-import")) back()
+        if (firstImport) state.advanceIntroduction(completedIntroductionStep)
     }
     fun requireProfile(action: () -> Unit) {
         if (state.hasProfile) action()
@@ -219,6 +222,8 @@ private val tabIcons = listOf("book", "table", "chart", "map", "profile", "setti
                 state.revision != null -> { state.clearRevision(); true }
                 state.busy != null -> { state.stopWork(); true }
                 current != null -> { back(); true }
+                introducing -> { state.advanceIntroduction(state.introductionStep - 1); true }
+                firstImport -> true
                 tab != "Logbook" -> { tab = "Logbook"; true }
                 else -> false
             }
@@ -228,7 +233,7 @@ private val tabIcons = listOf("book", "table", "chart", "map", "profile", "setti
         state.toast?.let { Toast.makeText(activity, it, Toast.LENGTH_SHORT).show(); state.toast = null }
     }
     LaunchedEffect(state.importReview) {
-        if (state.importReview != null && current?.name != "import-review") open(Screen("import-review"))
+        if (state.importReview != null && stack.none { it.name == "import-review" }) open(Screen("import-review"))
     }
     LaunchedEffect(visible, subscriptionRequired, state.automaticSync, state.webEnabled) {
         while (visible && !subscriptionRequired && state.automaticSync && state.webEnabled) {
@@ -247,7 +252,7 @@ private val tabIcons = listOf("book", "table", "chart", "map", "profile", "setti
         }
     }
 
-    val showHome = !subscriptionRequired && (current == null || stack.firstOrNull()?.name == "map-route")
+    val showHome = !introducing && !firstImport && !subscriptionRequired && (current == null || stack.firstOrNull()?.name == "map-route")
     Box(Modifier.fillMaxSize().background(p.canvas)) {
         if (showHome) {
             val accessibility = if (current == null) Modifier else Modifier.clearAndSetSemantics { }
@@ -260,18 +265,24 @@ private val tabIcons = listOf("book", "table", "chart", "map", "profile", "setti
                         when (tab) {
                             "Logbook" -> LogbookScreen(state, ::open)
                             "Totals" -> TotalsScreen(state, ::open)
-                            "Graphs" -> GraphsScreen(state, ::open)
+                            "Data" -> GraphsScreen(state, ::open)
                             "Map" -> FlightMapScreen(state.entries, state.night, covered = current != null, open = ::open)
                             "Profile" -> ProfileScreen(state, ::open)
-                            "Settings" -> SettingsScreen(state, ::open, subscriptions.enabled)
+                            "Settings" -> SettingsScreen(state, ::open, subscriptions.enabled) { tab = "Logbook" }
                         }
                     }
                 }
                 BottomTabs(tab) { tab = it }
             }
         }
-        if (!showHome || current != null) Column(Modifier.fillMaxSize().background(p.canvas)) {
-            if (subscriptionRequired && current?.name !in setOf("pair", "web-recovery", "conflicts", "subscription")) {
+        if (!showHome || current != null) Column(Modifier.fillMaxSize().background(if (current?.name == "map-route") Color.Transparent else p.canvas)) {
+            if (introducing) {
+                LogbookIntroduction(state.introductionStep,
+                    previous = { state.advanceIntroduction(state.introductionStep - 1) },
+                    next = { state.advanceIntroduction(state.introductionStep + 1) })
+            } else if (firstImport && current == null) {
+                ImportScreen(state, activity, engine, close = {}, startEmpty = { state.advanceIntroduction(completedIntroductionStep) })
+            } else if (!firstImport && subscriptionRequired && current?.name !in setOf("pair", "web-recovery", "conflicts", "subscription")) {
                 SubscriptionScreen(state, subscriptions, ::open)
             } else if (current?.name == "sync" && state.revision != null) {
                 RevisionScreen(requireNotNull(state.revision), state::clearRevision) { activity.openWebsite(cwpRevisionPage) }
@@ -287,11 +298,13 @@ private val tabIcons = listOf("book", "table", "chart", "map", "profile", "setti
                         "record" -> EntryDetail(state, requireNotNull(current.entry), ::open, close)
                         "duplicates" -> DuplicateFlightReview(state, close)
                         "matches" -> MatchingScreen(current.title, current.entries, ::open, close)
-                        "map-route" -> MatchingScreen(current.title, current.entries, ::open, close, current.mapScope)
+                        "map-route" -> MatchingScreen(current.title, current.entries, ::open, close, current.mapScope, current.mapAirports)
                         "pilot", "career" -> ProfileEditor(state, current.name == "career", close)
                         "sync" -> RosterSyncScreen(state, activity, close)
                         "files-import" -> ImportScreen(state, activity, engine, close)
-                        "import-review" -> state.importReview?.let { ImportReviewScreen(state, it, ::open, close, ::finishImport) }
+                        "import-review" -> state.importReview?.let { ImportReviewScreen(state, it, ::open, close, ::finishImport) {
+                            open(Screen("pilot"))
+                        } }
                         "device-sync", "linked" -> DeviceSyncScreen(state, ::open, close, ::showLinkedLogbook)
                         "web" -> WebScreen(state, activity, ::open, close)
                         "pair" -> PairScreen(state, close, ::showLinkedLogbook)

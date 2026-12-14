@@ -18,7 +18,7 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 
-@Composable internal fun SettingsScreen(state: LogbookState, open: (Screen) -> Unit, subscriptionsEnabled: Boolean = false) {
+@Composable internal fun SettingsScreen(state: LogbookState, open: (Screen) -> Unit, subscriptionsEnabled: Boolean = false, entriesCleared: () -> Unit = {}) {
     val p = PaletteNow.current
     LaunchedEffect(state.webEnabled) {
         if (state.webEnabled) state.checkIPadConnection()
@@ -58,6 +58,11 @@ import java.time.LocalDate
         }
         Panel {
             PanelTitle("Master Reset", "settings", p.warning)
+            ButtonTile("Clear flights and simulator sessions", "plane", primary = false, foreground = p.warning) {
+                state.message = Message("Clear flights and simulator sessions?",
+                    "This clears flights, simulator sessions, their corrections and carried-forward hours on this device. Your profile, career progression and saved sign-ins stay in place. Automatic backup and device sync turn off on this device, and existing online copies stay available.",
+                    "plane", "Clear Entries", "Cancel", { state.clearFlightAndSimulatorEntries(entriesCleared) }, true)
+            }
             ButtonTile("Erase local data", primary = false, foreground = p.red) {
                 state.message = Message("Erase JLogbook on this device?", "This erases your pilot profile, flights, roster, corrections, local recovery copies, settings and saved sign-ins on this device. Keep your recovery codes for cloud backups and JLogbook Web. Exported files and online copies stay available.",
                     "backup", "Erase Local Data", "Cancel", { state.replaceWithEmpty() }, true)

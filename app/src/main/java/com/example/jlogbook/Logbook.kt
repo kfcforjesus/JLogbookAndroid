@@ -200,6 +200,22 @@ internal fun effectiveEntries(book: JSONObject, includeDeleted: Boolean = false)
     }
 }.sortedWith(compareByDescending<Entry> { it.off ?: it.date?.atStartOfDay()?.toInstant(UTC) }.thenBy { it.id })
 
+internal fun clearedLogbookEntries(book: JSONObject, isSimulatorDuty: (String) -> Boolean): JSONObject =
+    book.copy().apply {
+        listOf("flights", "simulatorFlights", "flightCorrections", "simulatorCorrections").forEach { put(it, JSONArray()) }
+        listOf("openingBalance", "deletedFlightIDs", "registrationMatches", "literalRegistrationIDs",
+            "mainPortRegistrationMatches").forEach { remove(it) }
+        optJSONObject("roster")?.let { roster ->
+            val days = roster.list("days")
+            days.forEach { day ->
+                val remaining = day.list("activities").filterNot {
+                    operatingRosterFlight(it) || isSimulatorDuty(it.text("code"))
+                }
+                day.put("activities", JSONArray(remaining))
+            }
+        }
+    }
+
 internal fun emptyBook(identifier: String = uuid()) = json("identifier" to identifier).apply {
     recordKeys.forEach { put(it, JSONArray()) }
 }
@@ -367,11 +383,13 @@ internal fun reconcile(
                 val compatibleMarkers = listOf("userEdited", "discardedDuplicateID").all { key ->
                     prior.isNull(key) || revision.isNull(key) || prior.opt(key) == revision.opt(key)
                 }
-                fun withoutMarkers(item: JSONObject) = item.copy().apply {
+                fun revisionContents(item: JSONObject) = item.copy().apply {
+                    // The lookup already matched the UUID case-insensitively.
+                    remove("id")
                     remove("userEdited")
                     remove("discardedDuplicateID")
                 }
-                compatibleMarkers && withoutMarkers(prior).same(withoutMarkers(revision))
+                compatibleMarkers && revisionContents(prior).same(revisionContents(revision))
             }) {
                 "Two corrections share an ID and have different contents."
             }

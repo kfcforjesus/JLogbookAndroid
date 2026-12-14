@@ -59,15 +59,19 @@ import java.util.Locale
         if (upcoming) (upcomingEntries(state.book, now, state.entries) + completed).distinctBy { it.key } else completed
     }
     val count = all.count { it.review && !it.simulator && !it.raw.optBoolean("provisional") }
+    val activeIncomplete = incomplete.takeIf { count > 0 }
+    LaunchedEffect(count) {
+        if (count == 0) incomplete = null
+    }
     val duplicates = remember(state.entries) { state.duplicateFlightPairs().size }
     val query = search.trim()
-    val visible = remember(all, query, incomplete) {
+    val visible = remember(all, query, activeIncomplete) {
         all.filter { (query.isEmpty() || it.searchable.contains(query, ignoreCase = true)) &&
-            (incomplete == null || it.review && !it.simulator && !it.raw.optBoolean("provisional") &&
-                (incomplete == "*" || it.date?.toString()?.startsWith(incomplete.orEmpty()) == true)) }
+            (activeIncomplete == null || it.review && !it.simulator && !it.raw.optBoolean("provisional") &&
+                (activeIncomplete == "*" || it.date?.toString()?.startsWith(activeIncomplete) == true)) }
     }
     val groups = remember(visible) { visible.groupBy { it.date?.year ?: 0 }.toSortedMap(compareByDescending { it }) }
-    val focused = query.isNotEmpty() || incomplete != null
+    val focused = query.isNotEmpty() || activeIncomplete != null
     Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         if (!state.hasProfile) {
             Panel {
@@ -90,12 +94,14 @@ import java.util.Locale
                     upcoming = !upcoming; incomplete = null
                 }
             }
-            if (all.isNotEmpty() || incomplete != null) {
+            if (all.isNotEmpty()) {
                 Search(search, { search = it; years.clear(); months.clear() }, "Find an entry")
-                ButtonTile(if (incomplete == null) "Incomplete records · $count" else "Clear incomplete records filter · $count",
-                    primary = false, color = p.warning.copy(alpha = if (incomplete == null) 0.06f else 0.14f),
-                    foreground = if (count > 0) p.warning else p.muted, enabled = count > 0 || incomplete != null) {
-                    incomplete = if (incomplete == null) "*" else null
+            }
+            if (count > 0) {
+                ButtonTile(if (activeIncomplete == null) "Incomplete records · $count" else "Clear incomplete records filter · $count",
+                    primary = false, color = p.warning.copy(alpha = if (activeIncomplete == null) 0.06f else 0.14f),
+                    foreground = p.warning) {
+                    incomplete = if (activeIncomplete == null) "*" else null
                     years.clear()
                     months.clear()
                 }
@@ -336,15 +342,16 @@ import java.util.Locale
 }
 
 @Composable internal fun MatchingScreen(
-    title: String, entries: List<Entry>, open: (Screen) -> Unit, close: () -> Unit, mapScope: String? = null
+    title: String, entries: List<Entry>, open: (Screen) -> Unit, close: () -> Unit, mapScope: String? = null, mapAirports: String? = null
 ) {
     val p = PaletteNow.current
-    val routeEntries = remember(entries, mapScope) {
-        if (mapScope == null) entries else entries.sortedWith(compareByDescending<Entry> { it.date }.thenByDescending { it.off })
+    val years = remember(entries) {
+        entries.sortedWith(compareByDescending<Entry> { it.date }.thenByDescending { it.off }).groupBy { it.date?.year }
     }
-    Column(Modifier.fillMaxSize().background(p.canvas).navigationBarsPadding()) {
-        ModalHeader(title, if (mapScope == null) "plane" else "route", "Done", close)
-        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(vertical = 12.dp),
+    @Composable fun Content(modifier: Modifier) {
+        Column(modifier.background(p.canvas)) {
+            ModalHeader(title, if (mapScope == null) "plane" else "route", "Done", close, mapAirports)
+            LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 14.dp), contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             item {
                 if (mapScope == null) {
@@ -354,10 +361,21 @@ import java.util.Locale
                         ValueRow("Block time", hours(entries.sumOf { it.block }) + " h")
                     }
                 } else {
-                    MapRouteTotals(routeEntries, mapScope)
+                    MapRouteTotals(entries, mapScope)
                 }
             }
-            items(routeEntries, key = Entry::key) { entry -> SavedEntryRow(entry) { open(Screen("record", entry)) } }
+            years.forEach { (year, flights) ->
+                item(key = "year/" + year) { Txt(year?.toString() ?: "Undated", 16, Modifier.padding(6.dp), bold = true) }
+                items(flights, key = Entry::key) { entry -> SavedEntryRow(entry) { open(Screen("record", entry)) } }
+            }
+            }
+        }
+    }
+    if (mapScope == null) Content(Modifier.fillMaxSize().navigationBarsPadding())
+    else androidx.compose.ui.window.Dialog(close, androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+        BoxWithConstraints(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+            Content(Modifier.widthIn(max = 630.dp).fillMaxWidth().heightIn(max = maxHeight)
+                .clip(RoundedCornerShape(22.dp)))
         }
     }
 }
@@ -821,29 +839,32 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
 
 internal fun clockDuration(minutes: Int) = "%d:%02d".format(Locale.ROOT, minutes / 60, minutes % 60)
 
-@Composable internal fun DateInput(label: String, selected: String, displayFormat: DateTimeFormatter? = null, onDate: (String) -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+@Composable internal fun DateInput(label: String, selected: String, displayFormat: DateTimeFormatter? = null,
+                                      earliest: LocalDate = LocalDate.of(1900, 1, 1), latest: LocalDate = LocalDate.now(),
+                                      onDate: (String) -> Unit) {
+    var choosing by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     var editing by remember { mutableStateOf(false) }
     val parsed = remember(selected) { runCatching { LocalDate.parse(selected) }.getOrNull() }
     val current = parsed ?: LocalDate.now()
     val text = if (editing || displayFormat == null) null else parsed?.format(displayFormat)
     val order = LocalFlightInputOrder.current
+    if (choosing) LogbookDatePicker(label, current, earliest.coerceAtMost(latest), latest, { choosing = false }) { date ->
+        onDate(date.toString())
+        order?.advance(label)
+        choosing = false
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Input(label, text ?: isoDatePattern.digits(selected), { onDate(isoDatePattern.format(isoDatePattern.digits(it))) },
             Modifier.weight(1f).onFocusChanged { editing = it.isFocused }, keyboard = digitsKeyboard,
             transformation = if (text == null) isoDatePattern else VisualTransformation.None,
             completed = { value ->
                 val date = isoDatePattern.format(isoDatePattern.digits(value))
-                runCatching { LocalDate.parse(date) <= LocalDate.now() }.getOrDefault(false)
+                dateOrNull(date)?.let { it in earliest..latest } == true
             })
         ButtonTile("Date", "calendar", Modifier, primary = false) {
             if (displayFormat != null) focus.clearFocus()
-            android.app.DatePickerDialog(context, { _, year, month, day ->
-                val date = LocalDate.of(year, month + 1, day)
-                onDate(date.toString())
-                if (date <= LocalDate.now()) order?.advance(label)
-            }, current.year, current.monthValue - 1, current.dayOfMonth).show()
+            choosing = true
         }
     }
 }

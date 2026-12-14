@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Slider
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -41,7 +40,6 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
-import java.time.ZoneId
 import java.time.ZoneOffset.UTC
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -222,7 +220,7 @@ private fun compute(entries: List<Entry>, book: JSONObject, period: Period, grou
 }
 
 @Composable internal fun TotalsScreen(state: LogbookState, open: (Screen) -> Unit) {
-    val tabs = listOf("Logbook", "Summary", "Experience", "Groups")
+    val tabs = listOf("Logbook", "Aircraft", "Summary", "Experience", "Groups")
     var section by rememberSaveable { mutableStateOf("Logbook") }
     var scope by rememberSaveable { mutableStateOf("All time") }
     var year by rememberSaveable { mutableIntStateOf(LocalDate.now().year) }
@@ -233,8 +231,10 @@ private fun compute(entries: List<Entry>, book: JSONObject, period: Period, grou
     val book = state.book
     val years = remember(state.entries) { (state.entries.mapNotNull { it.date?.year } + LocalDate.now().year).distinct().sortedDescending() }
     Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        Segments(tabs, section, { section = it }, listOf("chart", "table", "book", "backup"))
-        if (section == "Groups") {
+        Segments(tabs, section, { section = it }, listOf("chart", "plane", "table", "book", "backup"))
+        if (section == "Aircraft") {
+            GraphsScreen(state, open, aircraftOnly = true)
+        } else if (section == "Groups") {
             FlowPage {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(Modifier.weight(1f)) { PanelTitle("Filter groups", "backup") }
@@ -490,12 +490,12 @@ private fun compute(entries: List<Entry>, book: JSONObject, period: Period, grou
 }
 
 internal data class Breakdown(val name: String, val minutes: Int, val flights: List<Entry>, val inPeriod: List<Entry>, val visits: Int = 0)
-private val graphLabels = listOf("Aircraft", "Crew", "Routes", "Ports", "Limits", "Personal")
+private val graphLabels = listOf("FRMS", "Crew", "Routes", "Ports", "Personal Data")
 private val aircraftGroupingLabels = listOf("Hours by aircraft type", "Hours by aircraft registration")
 private const val minimumAircraftMinutes = 50 * 60
 
-@Composable internal fun GraphsScreen(state: LogbookState, open: (Screen) -> Unit) {
-    var section by rememberSaveable { mutableStateOf("Aircraft") }
+@Composable internal fun GraphsScreen(state: LogbookState, open: (Screen) -> Unit, aircraftOnly: Boolean = false) {
+    var section by rememberSaveable { mutableStateOf(if (aircraftOnly) "Aircraft" else "FRMS") }
     var selectedYear by rememberSaveable { mutableStateOf("All time") }
     var search by rememberSaveable { mutableStateOf("") }
     var rego by rememberSaveable { mutableStateOf(false) }
@@ -506,12 +506,13 @@ private const val minimumAircraftMinutes = 50 * 60
     val entries = remember(state.entries) { state.entries.filter { !it.simulator && (it.on ?: Instant.EPOCH) <= Instant.now() } }
     val years = remember(entries) { listOf("All time") + entries.mapNotNull { it.date?.year }.distinct().sortedDescending().map(Int::toString) }
     val palette = PaletteNow.current
-    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        Segments(graphLabels, section, { section = it; search = ""; isolated = null },
-            listOf("plane", "crew", "route", "globe", "clock", "calendar"))
+    val padding = if (aircraftOnly) Modifier else Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+    Column(Modifier.fillMaxSize().then(padding), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        if (!aircraftOnly) Segments(graphLabels, section, { section = it; search = ""; isolated = null },
+            listOf("shield", "crew", "route", "globe", "calendar"))
         when (section) {
-            "Limits" -> Limits(state, open)
-            "Personal" -> PersonalData(state, open)
+            "FRMS" -> FrmsScreen(state)
+            "Personal Data" -> PersonalData(state, open)
             else -> {
                 val year = selectedYear.toIntOrNull()
                 val inPeriod = remember(entries, year) { entries.filter { year == null || it.date?.year == year } }
@@ -790,26 +791,7 @@ private fun chartColor(index: Int, p: Palette): Color =
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { ticks.forEach { Txt(it, 10, color = p.muted) } }
 }
 
-@Composable private fun Trend(values: List<Float>, max: Float, color: Color, title: String) {
-    val p = PaletteNow.current
-    Canvas(Modifier.fillMaxWidth().height(155.dp).semantics { contentDescription = title }) {
-        repeat(5) { i -> drawLine(p.border, Offset(0f, size.height * i / 4), Offset(size.width, size.height * i / 4), 1f) }
-        if (values.isNotEmpty()) {
-            val progress = size.width / values.lastIndex.coerceAtLeast(1)
-            val line = Path()
-            values.forEachIndexed { index, value ->
-                val y = size.height * (1f - value / max.coerceAtLeast(1f))
-                if (index == 0) line.moveTo(0f, y) else line.lineTo(index * progress, y)
-            }
-            val fill = Path().apply { addPath(line); lineTo(size.width, size.height); lineTo(0f, size.height); close() }
-            drawPath(fill, Brush.verticalGradient(listOf(color.copy(alpha = 0.35f), color.copy(alpha = 0.02f))))
-            drawPath(line, color, style = Stroke(width = 2.3.dp.toPx(), cap = StrokeCap.Round))
-        }
-    }
-}
-
 internal data class Window(val start: Instant, val end: Instant, val day: LocalDate)
-private data class LoggedTime(val duration: Int, val day: LocalDate, val window: Window?)
 
 internal fun rosterDuties(days: List<JSONObject>, now: Instant = Instant.now()): List<Window> =
     days.flatMap { day ->
@@ -902,113 +884,6 @@ internal fun reportProjection(book: JSONObject, entries: List<Entry>): JSONObjec
     }
     return json("schema" to 1, "days" to JSONArray(roster), "duties" to JSONArray(duties), "stays" to JSONArray(stays),
         "openingBalance" to book.optJSONObject("openingBalance"))
-}
-
-private enum class Limit(val label: String, val hours: Int, val days: Int, val duty: Boolean, val trendDays: Int) {
-    FLIGHT_28("Flight time · 28 days", 100, 28, false, 28),
-    DUTY_168("Duty time · 168 hours", 60, 7, true, 28),
-    DUTY_336("Duty time · 336 hours", 100, 14, true, 28),
-    FLIGHT_365("Flight time · 365 days", 1000, 365, false, 365)
-}
-
-@Composable private fun Limits(state: LogbookState, open: (Screen) -> Unit) {
-    val p = PaletteNow.current
-    val zone = ZoneId.of("Australia/Melbourne")
-    val now = Instant.now()
-    val today = now.atZone(zone).toLocalDate()
-    val book = state.book
-    val entries = state.entries
-    val source = metricResult(book, entries, today) {
-        val roster = book.objectValue("roster").list("days")
-        val intervals = rosterDuties(roster, now)
-        val flights = entries.filter { !it.simulator && it.block > 0 &&
-            (it.on ?: it.off ?: Instant.EPOCH) <= now }.mapNotNull { entry ->
-            val day = entry.off?.atZone(zone)?.toLocalDate() ?: entry.date ?: return@mapNotNull null
-            val start = entry.off
-            val end = entry.on
-            LoggedTime(entry.block, day, if (start != null && end != null) Window(start, end, day) else null)
-        }
-        Triple(roster, intervals, flights)
-    }
-    val roster = source?.first.orEmpty()
-    val intervals = source?.second.orEmpty()
-    val flights = source?.third.orEmpty()
-    val first = maxOf(today.minusYears(3), (flights.map { it.day } + intervals.map { it.day }).minOrNull() ?: today)
-    val range = java.time.temporal.ChronoUnit.DAYS.between(first, today).toInt()
-    var metric by rememberSaveable { mutableStateOf("Flight time · 28 days") }
-    var offset by rememberSaveable { mutableFloatStateOf(0f) }
-    val selected = Limit.entries.first { it.label == metric }
-    fun end(day: LocalDate) = if (day >= today) now else day.plusDays(1).atStartOfDay(zone).toInstant()
-    fun overlap(window: Window, start: Instant, end: Instant): Long =
-        (minOf(window.end, end).epochSecond - maxOf(window.start, start).epochSecond).coerceAtLeast(0)
-    val points = if (source == null) null else metricResult(flights, intervals, selected, first, today) {
-        val stats = ((first.minusDays(selected.trendDays.toLong())).toEpochDay()..today.toEpochDay()).map { stamp ->
-            val day = LocalDate.ofEpochDay(stamp)
-            val cutoff = end(day)
-            val earliest = day.minusDays(selected.days.toLong() - 1)
-            val start = if (selected.duty) cutoff.minusSeconds(selected.days * 86400L) else earliest.atStartOfDay(zone).toInstant()
-            if (selected.duty) intervals.sumOf { overlap(it, start, cutoff) } / 60f
-            else flights.sumOf { item -> item.window?.let { overlap(it, start, cutoff) } ?: (item.duration * 60L).takeIf { item.day in earliest..day } ?: 0L } / 60f
-        }
-        stats
-    }
-    val position = range - offset.coerceIn(0f, range.toFloat())
-    val through = first.plusDays(position.roundToInt().toLong())
-    val lower = through.minusDays(selected.trendDays.toLong() - 1)
-    val step = if (selected.trendDays > 50) 7 else 1
-    val chart = points?.let { (0..selected.trendDays step step).map { d ->
-        val index = position + d
-        val whole = index.toInt().coerceIn(0, points.lastIndex)
-        val a = points[whole]
-        val b = points.getOrElse(whole + 1) { a }
-        a + (b - a) * (index - whole).coerceIn(0f, 1f)
-    }
-    }
-    MetricLoading(points == null) {
-        FlowPage {
-            Panel {
-                PanelTitle(metric, "chart")
-                if (points == null || chart == null) {
-                    MetricPlaceholder(Modifier.width(145.dp), 13.dp)
-                    MetricPlaceholder(Modifier.width(83.dp), 25.dp)
-                    MetricChartPlaceholder(height = 144.dp)
-                    MetricPlaceholder(height = 9.dp)
-                } else {
-                    Txt("${lower.label()} – ${through.label()}", 13, color = p.muted)
-                    Txt(if (selected.duty && roster.isEmpty()) "Roster needed" else hours(points[(position.roundToInt() + selected.trendDays).coerceIn(0, points.lastIndex)].roundToInt()) + " h",
-                        24, bold = true, color = p.tint)
-                    Trend(chart, maxOf(selected.hours * 60f, chart.maxOrNull() ?: 1f), p.tint, metric)
-                    if (range > 0) Slider(value = position, onValueChange = { offset = range - it }, valueRange = 0f..range.toFloat(),
-                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Limits history" })
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Txt(first.label(), 11, color = p.faint)
-                        Txt("Now", 11, color = p.tint)
-                    }
-                }
-            }
-            PanelTitle("Rolling totals", "clock")
-            Txt("CAO 48.1 Appendix 2 reference limits.", 12, color = p.muted)
-            Limit.entries.forEach { limit ->
-                val cutoff = end(through)
-                val startDay = through.minusDays(limit.days.toLong() - 1)
-                val start = if (limit.duty) cutoff.minusSeconds(limit.days * 86400L) else startDay.atStartOfDay(zone).toInstant()
-                val value = if (limit.duty) intervals.sumOf { overlap(it, start, cutoff) } / 60
-                else flights.sumOf { item -> item.window?.let { overlap(it, start, cutoff) } ?: (item.duration * 60L).takeIf { item.day in startDay..through } ?: 0L } / 60
-                val color = if (value >= limit.hours * 60) p.warning else p.tint
-                Panel(Modifier.clickable { metric = limit.label }, edge = if (limit == selected) p.tint else p.border) {
-                    PanelTitle(limit.label, "clock")
-                    if (source == null) {
-                        MetricPlaceholder(Modifier.width(84.dp), 26.dp)
-                        MetricPlaceholder(height = 6.dp)
-                    } else {
-                        Txt(if (limit.duty && roster.isEmpty()) "Roster needed" else hours(value.toInt()) + " h", 24, bold = true, color = color)
-                        Meter(value.toFloat() / (limit.hours * 60), color)
-                    }
-                    Txt("${limit.hours} h reference limit", 12, color = p.muted)
-                }
-            }
-        }
-    }
 }
 
 private val personalMetrics = listOf("Block hours", "Duty", "Standby", "Positioning", "Overnights")

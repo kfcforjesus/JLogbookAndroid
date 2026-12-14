@@ -70,6 +70,31 @@ class PortVerification {
         assertEquals("VH-ABC", effectiveEntries(resolved.book).single { it.id == matched.text("id") }.registration)
     }
 
+    @Test fun followsNewerEditWhenSharedCorrectionUUIDUsesDifferentCase() {
+        val original = sample().raw
+        val filled = original.copy().put("registration", "VH-XYZ")
+        val shared = correction(filled, userEdited = true)
+            .put("id", "e7b47910-12fe-4b7d-8e63-712d0dd1dc4b")
+            .put("recordedAt", 812345600)
+        val canonicalShared = shared.copy().put("id", "E7B47910-12FE-4B7D-8E63-712D0DD1DC4B")
+        val newer = correction(filled.copy().put("number", "JQ522"), userEdited = true)
+            .put("recordedAt", 812345601)
+        val local = emptyBook().put("flights", JSONArray(listOf(original)))
+            .put("flightCorrections", JSONArray(listOf(shared)))
+        val remote = local.copy().put("flightCorrections", JSONArray(listOf(canonicalShared, newer)))
+
+        val result = reconcileWebRecords(local, remote)
+        assertTrue(result.conflicts.isEmpty())
+        assertEquals(2, result.book.list("flightCorrections").size)
+        val current = effectiveEntries(result.book).single()
+        assertEquals("JQ522", current.number)
+        assertEquals("VH-XYZ", current.registration)
+
+        val collision = canonicalShared.copy().put("replacement", filled.copy().put("registration", "VH-DEF"))
+        val inconsistent = remote.copy().put("flightCorrections", JSONArray(listOf(collision, newer)))
+        assertThrows(IllegalArgumentException::class.java) { reconcileWebRecords(local, inconsistent) }
+    }
+
     @Test fun flightEditAndDeletionSurviveOlderCopiesAndShiftedClocks() {
         val start = LocalDate.of(2025, 9, 13).apple()
         fun timedSector(offset: Long) = sample().raw.apply {
@@ -364,10 +389,14 @@ class PortVerification {
         val domestic = Movement("JQ526", "VH-VQE", java.time.Instant.parse("2026-07-02T12:02:00Z"), null, "YMML", "YSSY")
         assertEquals("VH-VQE", lookup.local(listOf(diverted), listOf(domestic)).single().registration)
         val afterTheDiversion = domestic.copy(departure = java.time.Instant.parse("2026-07-02T12:19:00Z"))
-        assertTrue(lookup.local(listOf(diverted), listOf(afterTheDiversion)).isEmpty())
+        assertEquals("VH-VQE", lookup.local(listOf(diverted), listOf(afterTheDiversion)).single().registration)
+        assertTrue(lookup.local(listOf(diverted), listOf(domestic.copy(number = "JST526H"))).isEmpty())
+        assertTrue(lookup.local(listOf(diverted), listOf(domestic.copy(origin = "YSSY"))).isEmpty())
+        assertTrue(lookup.local(listOf(diverted), listOf(domestic.copy(departure = domestic.departure.plusSeconds(86400)))).isEmpty())
+        assertTrue(lookup.local(listOf(diverted), listOf(domestic, domestic.copy(registration = "VH-XYZ"))).isEmpty())
     }
 
-    @Test fun publicArchiveChecksPaginationAndUsesOnlyTheMatchingRoute() {
+    @Test fun publicArchiveChecksPaginationAndMatchesBaseNumberAndDeparture() {
         val start = java.time.Instant.parse("2026-11-22T00:10:00Z")
         val flight = sample("JQ526H").let { entry -> entry.copy(raw = entry.raw.copy().put("registration", "")
             .put("offBlock", start.apple()).put("onBlock", start.plusSeconds(6000).apple()).apply { remove("loggedBlock") }) }
@@ -427,7 +456,7 @@ class PortVerification {
                 val actual = json("callsign" to "JST526", "registration" to "VH-ABC", "start_ts" to "2026-11-22T00:22:00Z",
                     "end_ts" to "2026-11-22T01:46:00Z", "start_airport_ident" to "YSSY",
                     "end_airport_ident" to "YMML", "requires_arrival_match" to true)
-                val other = actual.copy().put("registration", "VH-XYZ").put("end_airport_ident", "YBBN")
+                val other = actual.copy().put("registration", "VH-XYZ").put("start_airport_ident", "YBBN")
                 return Reply(200, json("flights" to JSONArray(listOf(other, actual))).toString().toByteArray())
             }
         }
@@ -543,7 +572,9 @@ class PortVerification {
             val lookup = RegistrationLookup(localContext)
             assertEquals("VH-ABC", source.acars(listOf(flight), lookup::airport).single().registration)
             val otherRoute = flight.copy(raw = flight.raw.copy().put("destination", "BNE"))
-            assertTrue(source.acars(listOf(otherRoute), lookup::airport).isEmpty())
+            assertEquals("VH-ABC", source.acars(listOf(otherRoute), lookup::airport).single().registration)
+            val wrongDeparture = flight.copy(raw = flight.raw.copy().put("origin", "BNE"))
+            assertTrue(source.acars(listOf(wrongDeparture), lookup::airport).isEmpty())
             assertEquals("VH-XYZ", lookup.local(listOf(flight), source.sixteenRight(listOf(flight))).single().registration)
             assertEquals(2, calls)
         } finally { testCache.deleteRecursively() }

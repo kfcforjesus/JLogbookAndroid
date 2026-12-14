@@ -3,11 +3,16 @@ package com.example.jlogbook
 import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +49,8 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     private var credential = loadSecret("web")
     private var lastSharedReport: String? = null
     private var activeWork: Job? = null
+    private var matchingJob: Deferred<List<Entry>>? = null
+    private var earlyReview: CompletableDeferred<Unit>? = null
     private val webSyncMutex = Mutex()
     private var lastCloudBackup = preferences.getString("lastCloudBackup", null)
     private var cloudKey = loadSecret("cloud")?.text("key")?.let { runCatching { CloudKey.read(it) }.getOrNull() }
@@ -52,6 +59,16 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         private set
     var entries by mutableStateOf(effectiveEntries(book))
         private set
+    var introductionStep by mutableIntStateOf(preferences.getInt("introductionStep",
+        if (store.loadError != null || book.has("profile") || book.has("roster") || entries.isNotEmpty() ||
+            book.has("openingBalance") || credential != null || cloudKey != null) completedIntroductionStep else 0))
+        private set
+
+    fun advanceIntroduction(step: Int) {
+        introductionStep = step.coerceIn(0, completedIntroductionStep)
+        preferences.edit().putInt("introductionStep", introductionStep).apply()
+    }
+
     var night by mutableStateOf(preferences.getBoolean("night", true))
         private set
     var busy by mutableStateOf<String?>(null)
@@ -90,6 +107,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         private set
     var cwpAccount by mutableStateOf(loadSecret("cwp")?.text("username"))
         private set
+    var importSelection by mutableStateOf<Set<String>?>(null)
     var importReview by mutableStateOf<ImportReview?>(null)
     var revision by mutableStateOf<CwpRevision?>(null)
         private set
@@ -775,8 +793,16 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
                 rosterSyncProgress = next.copy(fromPortal = initial.fromPortal)
             }
         } finally {
+            matchingJob?.cancel()
+            matchingJob = null
+            earlyReview = null
             rosterSyncProgress = null
         }
+    }
+
+    fun stopMatchingAndReview() {
+        if (rosterSyncProgress?.canReview != true) return
+        earlyReview?.complete(Unit)
     }
 
     fun cwpDownload(username: String, password: String, range: CwpRange, from: LocalDate?, individually: Boolean) =
@@ -796,13 +822,11 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
                     }.minOrNull()
                 val effectiveRange = if (requestedFrom == null) range else CwpRange.FROM
                 val effectiveFrom = listOfNotNull(requestedFrom, from.takeIf { range == CwpRange.FROM }).minOrNull()
-                val review = io {
-                    val roster = cwp.download(account, pass, effectiveRange, effectiveFrom, individually, profile, entries, progress)
-                    progress(RosterSyncProgress.Matching)
-                    registrationReview(roster, entries)
-                }
+                val roster = io { cwp.download(account, pass, effectiveRange, effectiveFrom, individually, profile, entries, progress) }
+                val review = matchRosterRegistrations(roster, progress)
                 secrets.write("cwp", json("username" to account, "password" to pass))
                 cwpAccount = account
+                importSelection = null
                 importReview = review
             } catch (pending: CwpRevisionRequired) {
                 secrets.write("cwp", json("username" to account, "password" to pass))
@@ -817,11 +841,10 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         "Reading roster PDF…", RosterSyncProgress.Importing.copy(fromPortal = false)
     ) { progress ->
         check(canSyncRoster) { "Complete career progression before syncing." }
-        importReview = io {
-            val roster = cwp.readPdf(read(), profile, entries)
-            progress(RosterSyncProgress.Matching)
-            registrationReview(roster, entries)
-        }
+        val roster = io { cwp.readPdf(read(), profile, entries) }
+        val review = matchRosterRegistrations(roster, progress)
+        importSelection = null
+        importReview = review
     }
 
     fun saveImport(review: ImportReview, selected: Set<String>, onDone: () -> Unit) = save("Import logbook") {
@@ -839,6 +862,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         review.opening?.let { next.put("openingBalance", mergeOpeningBalances(book.optJSONObject("openingBalance"), it)) }
         commit(next)
         importReview = null
+        importSelection = null
         toast = if (registrationCount == 0) {
             "${imported.size} entr${if (imported.size == 1) "y" else "ies"} saved"
         } else {
@@ -891,26 +915,71 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun registrationReview(review: ImportReview, existing: List<Entry>): ImportReview {
-        val archive = registrationArchive()
+    private suspend fun matchRosterRegistrations(review: ImportReview, progress: (RosterSyncProgress) -> Unit): ImportReview {
+        val existing = entries
+        val existingByID = existing.filterNot(Entry::simulator).associateBy(Entry::id)
         val excluded = book.excludedFlightIDs()
         val previous = existing + effectiveEntries(book, includeDeleted = true).filter { !it.simulator && it.id in excluded }
-        val existingByID = existing.filterNot(Entry::simulator).associateBy(Entry::id)
         val eligible = review.entries.filterNot { !it.simulator && it.id in excluded }
+        val overlap = io { reconcileRosterImports(review.copy(entries = eligible), previous, regoLookup::airport) }
+        val links = overlap.links.associate { it.source.id to it.savedID }
         val verified = eligible.map { incoming ->
-            val saved = existingByID[incoming.id]
+            val saved = existingByID[incoming.id] ?: links[incoming.id]?.let(existingByID::get)
             if (saved != null && incoming.registration.isBlank() && saved.registration.isNotBlank() &&
                 sameRegistrationSector(incoming, saved)) setRegistration(incoming, saved.registration) else incoming
         }
+        val flights = verified.filterNot(Entry::simulator)
+        val known = flights.filter { it.registration.isNotBlank() }.map(Entry::id).toSet()
+        val rosterIDs = flights.map { it.id to (links[it.id] ?: it.id) }
+        val early = CompletableDeferred<Unit>()
+        earlyReview = early
+        val latest = java.util.concurrent.atomic.AtomicReference<List<Entry>>(emptyList())
+        fun matched(matches: List<Entry>): Int {
+            val found = matches.map(Entry::id).toSet()
+            return rosterIDs.count { (source, saved) -> source in known || source in found || saved in found }
+        }
+        progress(RosterSyncProgress.matching(flights.size, known.size, RegistrationProgress(RegistrationStage.LOCAL, emptyList())))
+        val task = viewModelScope.async(Dispatchers.IO) {
+            runInterruptible {
+                regoLookup.rosterImport(existing, registrationArchive(), verified, review.coveredRosterDates) { update ->
+                    latest.set(update.matches)
+                    viewModelScope.launch {
+                        if (earlyReview === early && !early.isCompleted) {
+                            progress(RosterSyncProgress.matching(flights.size, matched(update.matches), update))
+                        }
+                    }
+                }
+            }
+        }
+        matchingJob = task
+        val found = try {
+            select<List<Entry>> {
+                task.onAwait { it }
+                early.onAwait { task.cancel(); latest.get() }
+            }
+        } finally {
+            earlyReview = null
+            matchingJob = null
+            task.cancel()
+        }
+        progress(RosterSyncProgress.review(flights.size, matched(found)))
+        return io {
+            registrationReview(review, verified, previous, existingByID, found).copy(
+                rosterFlightCount = flights.size, rosterRegistrationsMatched = matched(found))
+        }
+    }
+
+    private fun registrationReview(review: ImportReview, verified: List<Entry>, previous: List<Entry>,
+                                   existingByID: Map<String, Entry>, found: List<Entry>): ImportReview {
         val coveredDays = review.coveredRosterDates
-        val matches = regoLookup.rosterImport(existing, archive, verified, coveredDays).associateBy(Entry::id)
+        val matches = found.associateBy(Entry::id)
         val available = verified.map { source ->
             val match = matches[source.id]
             if (match != null && sameRegistrationSector(source, match)) setRegistration(source, match.registration) else source
         }
         val sources = available.filterNot(Entry::simulator).groupBy(Entry::id)
         val pending = book.pendingRosterReplacementIDs()
-        val candidates = existing.filter { !it.simulator && it.id in pending }.mapNotNull { saved ->
+        val candidates = existingByID.values.filter { it.id in pending }.mapNotNull { saved ->
             val source = saved.rosterSourceID()?.let { sources[it]?.singleOrNull() } ?: return@mapNotNull null
             if (source.off == saved.off && source.on == saved.on && (source.type.isBlank() || source.type == saved.type)) null
             else RosterReplacement(saved, source)
@@ -938,12 +1007,26 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         toast = "$count registrations saved"
     }
 
+    fun clearFlightAndSimulatorEntries(onDone: () -> Unit) = save("Clear entries") {
+        check(!webSyncMutex.isLocked) { "Wait for device sync to finish, then try again." }
+        commit(clearedLogbookEntries(book, cwp::isSimulatorDuty))
+        setAutoSync(false)
+        setAutoCloud(false)
+        pendingSync = null
+        lastSync = null
+        lastSharedReport = null
+        importReview = null
+        toast = "Flights and simulator sessions cleared"
+        onDone()
+    }
+
     fun replaceWithEmpty() = save("Reset logbook") {
         commit(emptyBook(), restore = true)
         secrets.clear()
         archiveFile.delete()
         recoveryFile.delete()
         preferences.edit().clear().apply()
+        advanceIntroduction(completedIntroductionStep)
         credential = null
         cloudKey = null
         webEnabled = false

@@ -15,11 +15,18 @@ import androidx.compose.ui.unit.dp
 import java.time.LocalDate
 import java.time.YearMonth
 
-@Composable internal fun ImportScreen(state: LogbookState, activity: MainActivity, engine: LocalInterchange, close: () -> Unit) {
+@Composable internal fun ImportScreen(state: LogbookState, activity: MainActivity, engine: LocalInterchange, close: () -> Unit, startEmpty: (() -> Unit)? = null) {
     val p = PaletteNow.current
     var order by rememberSaveable { mutableStateOf("Automatic") }
     var clock by rememberSaveable { mutableStateOf("Automatic") }
-    SheetPage("Import logbook", "import", close, back = "Cancel") {
+    SheetPage("Import logbook", "import", startEmpty ?: close, back = if (startEmpty == null) "Cancel" else "Start empty") {
+        if (startEmpty != null) Panel {
+            PanelTitle("Bring in your existing logbook", "book")
+            Txt("Choose an export, then review your flights and simulator sessions before saving.", color = p.muted)
+            ValueRow("LogTen", "Export Flights (Tab)")
+            ValueRow("ForeFlight", "Logbook CSV")
+            ValueRow("Other logbooks", "CSV, spreadsheet or tab-delimited text")
+        }
         Panel {
             PanelTitle("Import a logbook", "import")
             Txt("Choose a LogTen Pro tab export, a ForeFlight logbook, or a spreadsheet with your flight records.", color = p.muted)
@@ -31,7 +38,9 @@ import java.time.YearMonth
                 activity.choose(arrayOf("*/*")) { uri ->
                     state.work("Reading logbook…") {
                         val bytes = state.io { activity.read(uri, 24 * 1024 * 1024) }
-                        state.importReview = engine.import(bytes, state.entries, order, clock)
+                        val review = engine.import(bytes, state.entries, order, clock)
+                        state.importSelection = null
+                        state.importReview = review
                     }
                 }
             }
@@ -59,7 +68,7 @@ import java.time.YearMonth
     }
     val progress = state.rosterSyncProgress
     if (progress != null) {
-        RosterSyncProgressScreen(progress, state.canStopWork, cancel = state::stopWork)
+        RosterSyncProgressScreen(progress, state.canStopWork, cancel = state::stopWork, review = state::stopMatchingAndReview)
         return
     }
     SheetPage("Sync", "down", close, back = "Cancel") {
@@ -83,7 +92,20 @@ import java.time.YearMonth
         Panel {
             PanelTitle("Roster history", "calendar")
             Segments(CwpRange.entries.map { it.label }, range.label, { label -> range = CwpRange.entries.first { it.label == label } })
-            if (range == CwpRange.FROM) PatternInput("Start month (YYYY-MM)", month, isoMonthPattern) { month = it }
+            if (range == CwpRange.FROM) {
+                val today = YearMonth.now()
+                val lower = state.history.number("joinedOn")?.instant()?.day()?.let(YearMonth::from)
+                    ?: YearMonth.of(2004, 1)
+                val selected = (runCatching { YearMonth.parse(month) }.getOrNull() ?: today)
+                    .coerceIn(minOf(lower, today), today)
+                val monthNames = (1..12).map { selected.withMonth(it) }.filter { it in lower..today }
+                    .associateBy { it.month.getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.getDefault()) }
+                Pick("Start month", selected.month.getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.getDefault()),
+                    monthNames.keys.toList()) { name -> month = monthNames.getValue(name).toString() }
+                Pick("Year", selected.year.toString(), (today.year downTo minOf(today.year, lower.year)).map(Int::toString)) {
+                    month = selected.withYear(it.toInt()).coerceIn(minOf(lower, today), today).toString()
+                }
+            }
         }
         ButtonTile("Download roster", "down", enabled = canSubmit) { start(false) }
         if (range != CwpRange.LATEST) ButtonTile("Download individual periods", "calendar", primary = false, enabled = canSubmit) { start(true) }
@@ -96,13 +118,12 @@ import java.time.YearMonth
     }
 }
 
-@Composable internal fun ImportReviewScreen(state: LogbookState, review: ImportReview, open: (Screen) -> Unit, close: () -> Unit, done: () -> Unit) {
+@Composable internal fun ImportReviewScreen(state: LogbookState, review: ImportReview, open: (Screen) -> Unit, close: () -> Unit, done: () -> Unit, createProfile: () -> Unit = {}) {
     val p = PaletteNow.current
-    val selected = remember { mutableStateMapOf<String, Boolean>().apply {
-        review.entries.forEach { put(it.key, true) }
-    } }
+    val all = remember(review.entries) { review.entries.map(Entry::key).toSet() }
+    val selected = state.importSelection ?: all
     val pending = remember(state.book) { state.book.pendingRosterReplacementIDs() }
-    val count = review.entries.count { selected[it.key] == true }
+    val count = selected.count { it in all }
     Column(Modifier.fillMaxSize().background(p.canvas).navigationBarsPadding()) {
         ModalHeader(if (review.roster) "Review flights" else "Review import", "import", "Cancel", close)
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp), contentPadding = PaddingValues(vertical = 12.dp),
@@ -113,16 +134,9 @@ import java.time.YearMonth
                     ValueRow("Flights", review.entries.count { !it.simulator }.toString())
                     ValueRow("Simulator sessions", review.entries.count { it.simulator }.toString())
                     if (review.duplicates > 0) ValueRow("Already recorded", review.duplicates.toString())
-                    if (review.roster) {
-                        val newFlights = review.entries.filterNot(Entry::simulator)
-                        val found = newFlights.count { it.registration.isNotBlank() }
-                        if (newFlights.isNotEmpty()) {
-                            ValueRow("New flights with registrations", found.toString())
-                            ValueRow("New flights still missing a registration", (newFlights.size - found).toString())
-                        }
-                        if (review.registrationMatches.isNotEmpty()) {
-                            ValueRow("Matches for saved flights", review.registrationMatches.size.toString())
-                        }
+                    if (review.roster && review.rosterFlightCount > 0) {
+                        Txt("%,d of %,d flights have aircraft registrations".format(
+                            review.rosterRegistrationsMatched, review.rosterFlightCount), 13, bold = true)
                     }
                     if (review.days.isNotEmpty()) ValueRow("Roster days", review.days.size.toString())
                     if (review.warnings.isNotEmpty()) {
@@ -130,8 +144,7 @@ import java.time.YearMonth
                         if (review.warnings.size > 7) Txt("${review.warnings.size - 7} more rows need review", 12, color = p.muted)
                     }
                     if (review.entries.isNotEmpty()) ButtonTile(if (count == review.entries.size) "Clear selection" else "Select all", primary = false) {
-                        val select = count != review.entries.size
-                        review.entries.forEach { selected[it.key] = select }
+                        state.importSelection = if (count == review.entries.size) emptySet() else all
                     }
                 }
             }
@@ -150,7 +163,9 @@ import java.time.YearMonth
             }
             items(review.entries, key = Entry::key) { entry ->
                 Row(Modifier.fillMaxWidth().background(p.surface, RoundedCornerShape(10.dp)), verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(selected[entry.key] == true, { selected[entry.key] = it })
+                    Checkbox(entry.key in selected, { checked ->
+                        state.importSelection = if (checked) selected + entry.key else selected - entry.key
+                    })
                     Box(Modifier.weight(1f)) {
                         EntryRow(entry) { open(Screen(if (entry.simulator) "draft-sim" else "draft-flight", entry)) }
                     }
@@ -160,7 +175,8 @@ import java.time.YearMonth
         Column(Modifier.fillMaxWidth().background(p.surface).padding(13.dp)) {
             ButtonTile(if (count == 0) "Save roster data" else "Save $count ${if (count == 1) "entry" else "entries"}", "check",
                 enabled = count > 0 || review.days.isNotEmpty() || review.opening != null) {
-                state.saveImport(review, selected.filterValues { it }.keys, done)
+                if (!review.roster && !state.hasPilotDetails) createProfile()
+                else state.saveImport(review, selected, done)
             }
         }
     }

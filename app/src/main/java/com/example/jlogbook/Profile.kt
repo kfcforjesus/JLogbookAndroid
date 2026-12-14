@@ -108,6 +108,14 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
         "Enter a valid date of birth from 1900 through today."
     }
     val validBirth = birthDate?.takeIf { it in earliestBirth..latestBirth }
+    var chooseBirth by remember { mutableStateOf(false) }
+    if (chooseBirth) LogbookDatePicker("Date of birth", validBirth ?: latestBirth.minusYears(30),
+        earliestBirth, latestBirth, { chooseBirth = false }) { day ->
+        birthDay = day.dayOfMonth.toString()
+        birthMonth = day.monthValue.toString()
+        birthYear = day.year.toString()
+        chooseBirth = false
+    }
 
     LaunchedEffect(savedBirth) {
         if (savedBirth != null && birthDay.isEmpty() && birthMonth.isEmpty() && birthYear.isEmpty()) {
@@ -176,11 +184,12 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
                 Input("Year", birthYear, { birthYear = it.filter { digit -> digit in '0'..'9' }.take(4) },
                     Modifier.weight(1.2f), keyboard = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done))
             }
+            ButtonTile("Choose date of birth", "calendar", Modifier, primary = false) { chooseBirth = true }
             if (birthComplete && validBirth == null) Txt(birthError, 13, color = p.red)
         } else {
             Panel {
                 PanelTitle("Company history", "calendar")
-                DateInput("Jetstar joining date", joined) { joined = it; confirmed = false }
+                DateInput("Company joining date", joined, earliest = savedBirth ?: earliestBirth, latest = today) { joined = it; confirmed = false }
                 Pick("Joining fleet", fleets[fleet].orEmpty(), fleets.values.toList()) {
                     fleet = fleets.entries.first { item -> item.value == it }.key
                     confirmed = false
@@ -205,8 +214,8 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
                             milestones[index] = event.copy(role = it, checked = event.checked.takeIf { _ -> it == "Captain" }.orEmpty())
                             confirmed = false
                         }
-                        DateInput("Training started", event.start) { milestones[index] = event.copy(start = it); confirmed = false }
-                        if (event.role == "Captain") DateInput("Check to line (optional)", event.checked) {
+                        DateInput("Training started", event.start, earliest = dateOrNull(joined) ?: earliestBirth, latest = today) { milestones[index] = event.copy(start = it); confirmed = false }
+                        if (event.role == "Captain") DateInput("Check to line (optional)", event.checked, earliest = dateOrNull(event.start) ?: earliestBirth, latest = today) {
                             milestones[index] = event.copy(checked = it); confirmed = false
                         }
                         ButtonTile("Remove milestone", modifier = Modifier.fillMaxWidth(), primary = false,
