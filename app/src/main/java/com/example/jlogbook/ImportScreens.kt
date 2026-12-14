@@ -66,6 +66,22 @@ import java.time.YearMonth
         state.cwpDownload(if (editing) staffNumber else "", if (editing) password else "", range, from, individually)
         password = ""
     }
+    if (state.choosingRosterTimeMode) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = state::dismissRosterTimeMode) {
+            Panel {
+                PanelTitle("Roster time mode", "clock")
+                Txt("Choose the time mode used when this PDF was downloaded.", color = p.muted)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CwpTimeMode.entries.forEach { mode ->
+                        ButtonTile(mode.label, modifier = Modifier.weight(1f), primary = false) {
+                            state.chooseRosterTimeMode(mode)
+                        }
+                    }
+                }
+                ButtonTile("Cancel", "close", primary = false, onTap = state::dismissRosterTimeMode)
+            }
+        }
+    }
     val progress = state.rosterSyncProgress
     if (progress != null) {
         RosterSyncProgressScreen(progress, state.canStopWork, cancel = state::stopWork, review = state::stopMatchingAndReview)

@@ -760,7 +760,7 @@ class PortVerification {
         }
 
         val data = java.io.ByteArrayOutputStream().also { pdf.writeTo(it); pdf.close() }.toByteArray()
-        val review = CwpService(context).readPdf(data, JSONObject(), emptyList())
+        val review = CwpService(context).readPdf(data, JSONObject(), emptyList(), CwpTimeMode.LOCAL)
         val expectedDays = listOf("2025-11-30", "2025-12-01", "2025-12-06", "2025-12-12", "2025-12-16", "2026-01-01")
         assertEquals(expectedDays, review.days.map { it.number("date")?.instant()?.day().toString() })
         val december = LocalDate.of(2025, 12, 1)
@@ -779,6 +779,47 @@ class PortVerification {
         assertEquals(8 * 3600.0, requireNotNull(admin.number("checkOut")) - requireNotNull(admin.number("checkIn")), 0.0)
     }
 
+    @Test fun utcClockModePreservesInstantsAndFlightIdentityAcrossLocalMidnight() {
+        fun report(utc: Boolean, label: String? = null): ByteArray {
+            val pdf = android.graphics.pdf.PdfDocument()
+            val page = pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(612, 792, 1).create())
+            val ink = android.graphics.Paint().apply { textSize = 8f }
+            fun row(y: Float, vararg cells: Pair<Float, String>) {
+                cells.forEach { (x, value) -> page.canvas.drawText(value, x, y, ink) }
+            }
+            row(57f, 40f to "SYD", 267f to "01DEC25")
+            label?.let { row(85f, 44f to it) }
+            row(140f, 42f to if (utc) "12FRI" else "13SAT", 114f to "JQ612", 154f to if (utc) "20:00" else "07:00",
+                181f to "AVV", 216f to if (utc) "21:00" else "08:00", 250f to "SYD", 282f to if (utc) "22:30" else "09:30",
+                311f to if (utc) "23:00" else "10:00", 343f to "320")
+            pdf.finishPage(page)
+            return java.io.ByteArrayOutputStream().also { pdf.writeTo(it); pdf.close() }.toByteArray()
+        }
+
+        val service = CwpService(context)
+        val profile = JSONObject()
+        assertEquals(CwpTimeMode.UTC, cwpSettingsTimeMode(
+            "<table><tr><td>Roster time mode</td><td>UTC</td><td>Edit</td></tr></table>"))
+        assertEquals(CwpTimeMode.LOCAL, cwpSettingsTimeMode(
+            "<table><tr><td><span>Roster time mode</span></td><td>Local</td></tr></table>"))
+        assertNull(cwpSettingsTimeMode("<table><tr><td>Previous time mode</td><td>UTC</td></tr></table>"))
+        assertThrows(CwpPdfTimeModeRequired::class.java) { service.readPdf(report(true), profile, emptyList()) }
+        val utc = service.readPdf(report(true), profile, emptyList(), CwpTimeMode.UTC)
+        val labeledUTC = service.readPdf(report(true, "Roster time mode: UTC"), profile, emptyList())
+        val local = service.readPdf(report(false), profile, emptyList(), CwpTimeMode.LOCAL)
+        val flight = utc.entries.single()
+        assertEquals(java.time.Instant.parse("2025-12-12T21:00:00Z"), flight.off)
+        assertEquals(java.time.Instant.parse("2025-12-12T22:30:00Z"), flight.on)
+        assertEquals(flight.off, labeledUTC.entries.single().off)
+        assertEquals(flight.off, local.entries.single().off)
+        assertEquals(flight.id, local.entries.single().id)
+        assertEquals(LocalDate.of(2025, 12, 12), utc.reportDates[flight.id])
+        val row = utc.days.single().list("activities").single()
+        assertEquals("utc", row.text("cwpTimeMode"))
+        assertEquals(java.time.Instant.parse("2025-12-12T20:00:00Z"), row.number("checkIn")?.instant())
+        assertEquals(java.time.Instant.parse("2025-12-12T23:00:00Z"), row.number("checkOut")?.instant())
+    }
+
     @Test fun pdfReportImportsAnOperatingSectorAndSimulator() {
         val pdf = android.graphics.pdf.PdfDocument()
         val page = pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, 1).create())
@@ -793,7 +834,7 @@ class PortVerification {
         val profile = json("fullName" to "Test Pilot", "companyHistory" to json("confirmedComplete" to true, "joinedFleet" to "Airbus",
             "joinedOn" to LocalDate.of(2019, 1, 1).apple(), "training" to JSONArray(listOf(json(
                 "fleet" to "Airbus", "role" to "First Officer", "startedOn" to LocalDate.of(2019, 1, 1).apple())))))
-        val review = CwpService(context).readPdf(bytes, profile, emptyList())
+        val review = CwpService(context).readPdf(bytes, profile, emptyList(), CwpTimeMode.LOCAL)
         assertEquals(2, review.days.size)
         val sector = review.entries.single { !it.simulator }
         assertEquals("JQ520", sector.number)

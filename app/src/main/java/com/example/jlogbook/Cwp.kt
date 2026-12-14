@@ -24,6 +24,31 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal enum class CwpTimeMode(val label: String) {
+    LOCAL("Local"), UTC("UTC");
+
+    companion object {
+        fun parse(value: String): CwpTimeMode? = when (value.trim().uppercase(Locale.ROOT)) {
+            "LOCAL", "LT" -> LOCAL
+            "UTC", "GMT" -> UTC
+            else -> null
+        }
+    }
+}
+
+internal class CwpPdfTimeModeRequired : Exception()
+
+internal fun cwpSettingsTimeMode(html: String): CwpTimeMode? =
+    Jsoup.parse(html).select("td").firstNotNullOfOrNull { cell ->
+        if (cell.text().equals("Roster time mode", ignoreCase = true)) {
+            cell.nextElementSibling()?.text()?.let(CwpTimeMode::parse)
+        } else null
+    }
+
+private val rosterTimeLabel = Regex(
+    """(?im)^[ \t]*(?:(?:roster[ \t]+)?time[ \t]+mode[ \t]*:|(?:all[ \t]+)?times[ \t]+(?:are[ \t]+)?(?:shown[ \t]+)?(?:in[ \t]+|:[ \t]*))[ \t\r\n]*(UTC|GMT|Local|LT)\b"""
+)
+
 internal enum class CwpRange(val label: String) { LATEST("Latest"), FROM("From month"), ALL("All available") }
 internal class CwpError(message: String) : Exception(message)
 internal class CwpRevisionRequired(val revision: CwpRevision) : Exception("A roster revision requires acknowledgment.")
@@ -131,6 +156,7 @@ internal fun operatingRosterFlight(activity: JSONObject): Boolean =
 internal class CwpService(private val context: Context, private val transport: Transport = Transport()) {
     private val login = "/CWP_WA/CWPLogin.aspx"
     private val reports = "/CWP_WA/CWP_Reports.aspx"
+    private val settings = "/CWP_WA/CWP_MySettings.aspx"
     private val revisionPath = "/CWP_WA/CWP_Revision.aspx"
     private val roster = "/CWP_WA/CWP_RosterTW.aspx"
     private val perma = "/CWP_WA/CWP_Perma.aspx"
@@ -199,7 +225,7 @@ internal class CwpService(private val context: Context, private val transport: T
         val path = url.path.lowercase()
         if (posting && path != login.lowercase()) return false
         if (path == login.lowercase()) return url.query == null || url.query.equals("ReturnUrl=$reports", true)
-        if (path in listOf(reports, revisionPath, roster, "/CWP_WA/Default.aspx", "/CWP_WA/CWP_Default.aspx", "/CWP_WA/CWP_MyInfo.aspx",
+        if (path in listOf(reports, revisionPath, roster, settings, "/CWP_WA/Default.aspx", "/CWP_WA/CWP_Default.aspx", "/CWP_WA/CWP_MyInfo.aspx",
                 "/CWP_WA/CWP_LogOut.aspx").map { it.lowercase() }) return url.query == null
         if (path == perma.lowercase()) return url.query?.matches(Regex("perm=per&rosterperiod=[0-9]{8}-[0-9]{8}")) == true
         if (path != pdf.lowercase()) return false
@@ -239,6 +265,9 @@ internal class CwpService(private val context: Context, private val transport: T
             listOf(attrs["name"], attrs["id"]).any { name -> name?.lowercase()?.endsWith("dropperma") == true }
         }.toList()
         if (selectors.isEmpty()) throw CwpError("CWP didn’t show any roster report options.")
+        val preferences = session.report(cwpOrigin + settings)
+        val timeMode = cwpSettingsTimeMode(preferences.bytes.toString(Charsets.UTF_8)).takeIf { preferences.status == 200 }
+            ?: throw CwpError("CWP’s roster time mode could not be read from My settings. Try Sync again, or import a roster PDF and choose Local or UTC.")
         val date = DateTimeFormatter.BASIC_ISO_DATE
         val periods = selectors.flatMap { selector ->
             Regex("<option\\b([^>]*)>(.*?)</option>", htmlOptions).findAll(selector.groupValues[2]).mapNotNull { item ->
@@ -258,9 +287,9 @@ internal class CwpService(private val context: Context, private val transport: T
             val responsePdf = session.report(cwpOrigin + pdf + "?apage=roster&rosttype=detailed&sysemp=$employee&ts=" + stamp(),
                 limit = 10_000_000, expectsPdf = true)
             progress(RosterSyncProgress.Importing)
-            val review = readPdf(responsePdf.bytes, profile, recorded)
+            val review = readPdf(responsePdf.bytes, profile, recorded, timeMode)
             if (range != CwpRange.FROM || from == null) return review
-            return review.copy(entries = review.entries.filter { it.date?.let { day -> day >= from } == true },
+            return review.copy(entries = review.entries.filter { review.reportDates[it.id]?.let { day -> day >= from } == true },
                 days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day >= from } == true },
                 coveredRosterDates = review.coveredRosterDates.filterTo(mutableSetOf()) { it >= from })
         }
@@ -285,17 +314,18 @@ internal class CwpService(private val context: Context, private val transport: T
                 limit = if (combined) 64_000_000 else 10_000_000, expectsPdf = true)
             if (!isPdf(report.bytes)) throw CwpError(if (combined) "The combined report was unavailable. Try downloading individual periods." else "CWP couldn’t supply the roster PDF.")
             progress(RosterSyncProgress.Importing)
-            val review = readPdf(report.bytes, profile, recorded)
+            val review = readPdf(report.bytes, profile, recorded, timeMode)
             if (combined && eligible.any { (a, b) -> review.days.none { it.number("date")?.instant()?.day()?.let { day -> day in a..b } == true } }) {
                 throw CwpError("The combined report omitted roster periods. Try downloading individual periods.")
             }
-            result += review.copy(entries = review.entries.filter { it.date?.let { day -> day in start.minusDays(1)..last.plusDays(1) } == true },
+            result += review.copy(entries = review.entries.filter { review.reportDates[it.id]?.let { day -> day in start.minusDays(1)..last.plusDays(1) } == true },
                 days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day in start..last } == true },
                 coveredRosterDates = review.coveredRosterDates.filterTo(mutableSetOf()) { it in start..last })
         }
         return ImportReview(result.flatMap { it.entries }.distinctBy { it.key }, result.flatMap { it.warnings },
             result.sumOf { it.duplicates }, result.flatMap { it.days }.distinctBy { it.number("date") }, roster = true,
-            coveredRosterDates = result.flatMap { it.coveredRosterDates }.toSet())
+            coveredRosterDates = result.flatMap { it.coveredRosterDates }.toSet(),
+            reportDates = result.flatMap { it.reportDates.entries }.associate { it.key to it.value })
     }
 
     private fun stamp() = "tsRM" + java.time.ZonedDateTime.now(ZoneId.of("Australia/Melbourne"))
@@ -303,9 +333,12 @@ internal class CwpService(private val context: Context, private val transport: T
     private fun isPdf(bytes: ByteArray) = bytes.size > 4 && bytes[0] == 37.toByte() && bytes[1] == 80.toByte() &&
         bytes[2] == 68.toByte() && bytes[3] == 70.toByte()
 
-    fun readPdf(bytes: ByteArray, profile: JSONObject, recorded: List<Entry>): ImportReview {
+    fun readPdf(bytes: ByteArray, profile: JSONObject, recorded: List<Entry>, timeMode: CwpTimeMode? = null): ImportReview {
         require(isPdf(bytes)) { "Choose a detailed CWP roster PDF." }
         val pages = extractPages(bytes)
+        val printedMode = pages.firstOrNull()?.lines?.joinToString("\n", transform = PrintedLine::text)
+            ?.let { rosterTimeLabel.find(it)?.groupValues?.get(1) }?.let(CwpTimeMode::parse)
+        val mode = printedMode ?: timeMode ?: throw CwpPdfTimeModeRequired()
         val rowsByDay = linkedMapOf<LocalDate, MutableList<PrintedActivity>>()
         val bases = linkedMapOf<LocalDate, String>()
         val documentLines = pages.flatMap { it.lines.map(PrintedLine::text) }
@@ -354,22 +387,25 @@ internal class CwpService(private val context: Context, private val transport: T
         val known = recorded.associateBy { it.id }
         val imported = mutableListOf<Entry>()
         val days = mutableListOf<JSONObject>()
+        val reportDates = mutableMapOf<String, LocalDate>()
+        val flightOccurrences = mutableMapOf<String, Int>()
+        val simulatorOccurrences = mutableMapOf<String, Int>()
+        val activitiesByDay = combineRows(rowsByDay.values.flatten()).groupBy(PrintedActivity::day)
         var duplicates = 0
         var omitted = 0
-        for ((day, rowList) in rowsByDay) {
-            val activityCounts = mutableMapOf<String, Int>()
+        for (day in rowsByDay.keys) {
             val allActivities = JSONArray()
-            val combined = combineRows(rowList)
-            for (row in combined) {
-                val start = wall(row.day, row.origin, row.departure, row.base)
-                val end = arrival(row.day, row.destination, row.arrival, row.base, start)
-                val checkIn = wall(row.day, row.origin, row.checkIn, row.base)?.let {
-                    if (start != null && it > start) wall(row.day.minusDays(1), row.origin, row.checkIn, row.base) else it
+            for (row in activitiesByDay[day].orEmpty()) {
+                val start = wall(row.day, row.origin, row.departure, row.base, mode)
+                val end = arrival(row.day, row.destination, row.arrival, row.base, mode, start)
+                val checkIn = wall(row.day, row.origin, row.checkIn, row.base, mode)?.let {
+                    if (start != null && it > start) wall(row.day.minusDays(1), row.origin, row.checkIn, row.base, mode) else it
                 }
-                val checkOut = arrival(row.day, row.destination, row.checkOut, row.base, end ?: start ?: checkIn, allowEqual = true)
+                val checkOut = arrival(row.day, row.destination, row.checkOut, row.base, mode, end ?: start ?: checkIn, allowEqual = true)
                 val archive = json("code" to row.code, "designator" to row.designator, "origin" to row.origin,
                     "destination" to row.destination, "printedCheckIn" to row.checkIn, "printedCheckOut" to row.checkOut,
                     "printedDeparture" to row.departure, "printedArrival" to row.arrival)
+                if (mode == CwpTimeMode.UTC) archive.put("cwpTimeMode", "utc")
                 listOf("departure" to start, "arrival" to end, "checkIn" to checkIn, "checkOut" to checkOut).forEach { (key, value) ->
                     value?.let { archive.put(key, it.apple()) }
                 }
@@ -377,32 +413,41 @@ internal class CwpService(private val context: Context, private val transport: T
                 val flags = row.designator.split(Regex("[^A-Z]+")).toSet()
                 val completed = (end ?: checkOut)?.let { it <= now } ?: (day < now.atZone(zone(row.base) ?: ZoneId.of("Australia/Melbourne")).toLocalDate())
                 if (simCodes.has(row.code) && completed) {
-                    val index = activityCounts.merge(row.code, 1, Int::plus)!! - 1
-                    val id = "roster-simulator/${day.toEpochDay()}/${row.code}/$index"
+                    val localZone = zone(row.origin) ?: zone(row.destination) ?: zone(row.base)
+                    val localDay = if (mode == CwpTimeMode.UTC && localZone != null)
+                        (checkIn ?: start)?.atZone(localZone)?.toLocalDate() ?: day else day
+                    val key = localDay.toEpochDay().toString() + "/" + row.code
+                    val index = simulatorOccurrences.merge(key, 1, Int::plus)!! - 1
+                    val id = "roster-simulator/$key/$index"
                     if (id in known) duplicates++ else {
-                        val type = row.aircraft.takeIf(String::isNotBlank)?.let(::aircraftName) ?: fleetType(profile, day)
+                        reportDates[id] = day
+                        val type = row.aircraft.takeIf(String::isNotBlank)?.let(::aircraftName) ?: fleetType(profile, localDay)
                         val title = simCodes.text(row.code)
                         val location = listOf(row.origin, row.destination).filter { zone(it) != null }.distinct().singleOrNull()
                         val credits = JSONArray()
                         if (flags.any { it in listOf("T", "TR", "TRN", "TRAINEE") }) credits.put("dual").put(json("minutes" to 240))
                         val time = json("capacities" to credits)
                         if (flags.any { it in listOf("I", "SI", "AI") }) time.put("instructorMinutes", 240)
-                        imported += Entry(true, json("id" to id, "start" to day.apple(), "dateOnly" to true, "loggedMinutes" to 240,
+                        imported += Entry(true, json("id" to id, "start" to localDay.apple(), "dateOnly" to true, "loggedMinutes" to 240,
                             "aircraftType" to type, "activity" to title, "location" to location, "pilotTimes" to time, "rosterDutyCode" to row.code))
                     }
                 } else if (operatingRosterFlight(archive)) {
-                    val key = "${day.toEpochDay()}|${row.code}|${row.origin}|${row.destination}"
-                    val id = "$key|${activityCounts.merge(key, 1, Int::plus)!! - 1}"
+                    val localZone = zone(row.origin)
+                    val localDay = if (mode == CwpTimeMode.UTC && localZone != null)
+                        start?.atZone(localZone)?.toLocalDate() ?: day else day
+                    val key = listOf(localDay.toEpochDay(), row.code, row.origin, row.destination).joinToString("|")
+                    val id = "$key|${flightOccurrences.merge(key, 1, Int::plus)!! - 1}"
+                    reportDates[id] = day
                     val listing = crew[day.format(rosterDateFormat).uppercase(Locale.ROOT) + "/" + row.code]?.distinct()?.singleOrNull()
                     val other = otherPilot(profile.text("fullName"), listing?.first.orEmpty())
                     val instructor = listing?.second?.any { crewKey(it) == crewKey(other.orEmpty()) } == true
                     val type = aircraftName(row.aircraft)
-                    val air = json("id" to id, "date" to day.apple(), "aircraftType" to type, "rosterPilotIsInstructor" to ("I" in flags))
+                    val air = json("id" to id, "date" to localDay.apple(), "aircraftType" to type, "rosterPilotIsInstructor" to ("I" in flags))
                     listing?.let { air.put("operatingCrew", JSONArray(it.first)).put("rosterInstructors", JSONArray(it.second)).put("crewInPrintedOrder", true) }
                     archive.put("flight", air)
                     if (completed && start != null && end != null) {
                         val block = durationMinutes(start, end)
-                        val capacity = companyCapacity(profile, type, day, instructor)
+                        val capacity = companyCapacity(profile, type, localDay, instructor)
                         val night = daylight.nightMinutes(listOf(row.origin to row.destination), start, end)
                         val times = JSONArray()
                         if (capacity != null) times.put(capacity).put(json("minutes" to block, "nightMinutes" to night,
@@ -427,14 +472,14 @@ internal class CwpService(private val context: Context, private val transport: T
                 "hotels" to JSONArray(hotels[day].orEmpty()), "importedAt" to now.apple())
         }
         val warnings = if (omitted > 0) listOf("$omitted completed sectors couldn’t be read from the PDF.") else emptyList()
-        return ImportReview(imported, warnings, duplicates, days, roster = true, coveredRosterDates = coveredRosterDates)
+        return ImportReview(imported, warnings, duplicates, days, roster = true, coveredRosterDates = coveredRosterDates, reportDates = reportDates)
     }
 
     fun isSimulatorDuty(code: String) = simCodes.has(code)
 
     private fun zone(airport: String) = zones.text(airport).takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() }
 
-    private fun wall(day: LocalDate, port: String, printed: String, base: String): Instant? {
+    private fun wall(day: LocalDate, port: String, printed: String, base: String, mode: CwpTimeMode): Instant? {
         val value = printed.trim().uppercase(Locale.ROOT)
         val match = Regex("^([0-2][0-9]):?([0-5][0-9])(?:\\s*([+-][0-9]))?[A-Z]?$").matchEntire(value) ?: return null
         val (hour, minute, offset) = match.destructured
@@ -442,14 +487,15 @@ internal class CwpService(private val context: Context, private val transport: T
             if (hour == "24" && minute == "00") day.plusDays(1).atStartOfDay()
             else day.atTime(LocalTime.of(hour.toInt(), minute.toInt()))
         }.getOrNull() ?: return null
-        return parsed.plusDays(offset.toLongOrNull() ?: 0).atZone(zone(port) ?: zone(base) ?: return null).toInstant()
+        val clockZone = if (mode == CwpTimeMode.UTC) UTC else zone(port) ?: zone(base) ?: return null
+        return parsed.plusDays(offset.toLongOrNull() ?: 0).atZone(clockZone).toInstant()
     }
 
-    // Resolves the port-local finish time across midnight and allows checkout at the activity's exact end.
-    private fun arrival(day: LocalDate, port: String, printed: String, base: String, after: Instant?,
+    // Resolves the reported clock across midnight and allows checkout at the activity's exact end.
+    private fun arrival(day: LocalDate, port: String, printed: String, base: String, mode: CwpTimeMode, after: Instant?,
                         allowEqual: Boolean = false): Instant? {
-        if (after == null) return wall(day, port, printed, base)
-        return (-1L..2L).asSequence().mapNotNull { wall(day.plusDays(it), port, printed, base) }
+        if (after == null) return wall(day, port, printed, base, mode)
+        return (-1L..2L).asSequence().mapNotNull { wall(day.plusDays(it), port, printed, base, mode) }
             .firstOrNull { it.epochSecond - after.epochSecond in (if (allowEqual) 0L else 60L) until 86_400L }
     }
 
@@ -560,7 +606,8 @@ private fun combineRows(rows: List<PrintedActivity>): List<PrintedActivity> {
     val result = mutableListOf<PrintedActivity>()
     for (row in rows.distinct()) {
         val previous = result.lastOrNull()
-        if (previous != null && previous.code.startsWith("JQ") && previous.code == row.code &&
+        if (previous != null && row.day <= previous.day.plusDays(1) &&
+            previous.code.startsWith("JQ") && previous.code == row.code &&
             previous.origin.isNotBlank() && previous.destination.isBlank() && row.destination.isNotBlank() &&
             (row.origin.isBlank() || row.origin == previous.origin)) {
             result[result.lastIndex] = previous.copy(destination = row.destination, arrival = row.arrival,

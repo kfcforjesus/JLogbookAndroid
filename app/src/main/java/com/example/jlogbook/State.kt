@@ -75,6 +75,9 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         private set
     var rosterSyncProgress by mutableStateOf<RosterSyncProgress?>(null)
         private set
+    private var pendingRosterPdf: ByteArray? = null
+    var choosingRosterTimeMode by mutableStateOf(false)
+        private set
     var canStopWork by mutableStateOf(false)
         private set
     var message by mutableStateOf<Message?>(store.loadError?.let { Message("Logbook unavailable", it) })
@@ -837,14 +840,31 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
 
     fun clearRevision() { revision = null }
 
-    fun readRosterPdf(read: () -> ByteArray) = rosterWork(
+    fun readRosterPdf(timeMode: CwpTimeMode? = null, read: () -> ByteArray) = rosterWork(
         "Reading roster PDF…", RosterSyncProgress.Importing.copy(fromPortal = false)
     ) { progress ->
         check(canSyncRoster) { "Complete career progression before syncing." }
-        val roster = io { cwp.readPdf(read(), profile, entries) }
+        val bytes = io(read)
+        val roster = try { io { cwp.readPdf(bytes, profile, entries, timeMode) } }
+        catch (_: CwpPdfTimeModeRequired) {
+            pendingRosterPdf = bytes
+            choosingRosterTimeMode = true
+            return@rosterWork
+        }
         val review = matchRosterRegistrations(roster, progress)
         importSelection = null
         importReview = review
+    }
+
+    fun dismissRosterTimeMode() {
+        pendingRosterPdf = null
+        choosingRosterTimeMode = false
+    }
+
+    fun chooseRosterTimeMode(timeMode: CwpTimeMode) {
+        val bytes = pendingRosterPdf ?: return
+        dismissRosterTimeMode()
+        readRosterPdf(timeMode) { bytes }
     }
 
     fun saveImport(review: ImportReview, selected: Set<String>, onDone: () -> Unit) = save("Import logbook") {
@@ -986,7 +1006,10 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         }
         val result = reconcileRosterImports(review.copy(entries = available), previous, regoLookup::airport)
         return result.copy(
-            links = result.links.filter { link -> existingByID[link.savedID]?.let(regoLookup::rosterDate) in coveredDays },
+            links = result.links.filter { link ->
+                existingByID[link.savedID]?.let(regoLookup::rosterDate) in coveredDays ||
+                    review.reportDates[link.source.id] in coveredDays
+            },
             rosterReplacements = candidates,
             registrationMatches = matches.values.filter { it.id in existingByID }
         )

@@ -175,8 +175,10 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
     // Checks new sectors and retries saved sectors inside the roster dates being downloaded.
     fun rosterImport(saved: List<Entry>, archive: List<Movement>, incoming: List<Entry>, coveredDays: Set<LocalDate>,
                      now: Instant = Instant.now(), onProgress: (RegistrationProgress) -> Unit = {}): List<Entry> {
-        val savedInScope = saved.filter { !it.simulator && rosterDate(it) in coveredDays }
-        val savedIDs = saved.map(Entry::id).toSet()
+        val incomingIDs = incoming.map(Entry::id).toSet()
+        val savedInScope = saved.filter { !it.simulator &&
+            (rosterDate(it) in coveredDays || (it.rosterSourceID() ?: it.id) in incomingIDs) }
+        val savedIDs = saved.flatMap { listOfNotNull(it.id, it.rosterSourceID()) }.toSet()
         val newFlights = incoming.filterNot { it.id in savedIDs }
         return matchArchives(saved + newFlights, archive, newFlights + savedInScope, automatic = true, now = now, onProgress = onProgress)
     }
