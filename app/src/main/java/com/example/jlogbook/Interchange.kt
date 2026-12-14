@@ -29,7 +29,8 @@ internal data class ImportReview(
     val coveredRosterDates: Set<LocalDate> = emptySet(),
     val rosterFlightCount: Int = 0,
     val rosterRegistrationsMatched: Int = 0,
-    val reportDates: Map<String, LocalDate> = emptyMap()
+    val reportDates: Map<String, LocalDate> = emptyMap(),
+    val fromRosterSync: Boolean = false
 )
 
 internal class LocalInterchange(private val context: Context) {

@@ -53,7 +53,7 @@ import java.time.YearMonth
     var staffNumber by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var editing by rememberSaveable { mutableStateOf(state.cwpAccount == null) }
-    var range by rememberSaveable { mutableStateOf(state.lastRosterRange()) }
+    var range by rememberSaveable { mutableStateOf(CwpRange.LATEST) }
     var month by rememberSaveable { mutableStateOf(state.lastRosterMonth()) }
     val canSubmit = !editing && state.cwpAccount != null || staffNumber.isNotBlank() && password.isNotEmpty()
     fun start(individually: Boolean) {
@@ -62,7 +62,7 @@ import java.time.YearMonth
             state.message = Message("Roster history", "Enter the start month as YYYY-MM.")
             return
         }
-        state.rememberRosterRange(range, month)
+        state.rememberRosterMonth(month)
         state.cwpDownload(if (editing) staffNumber else "", if (editing) password else "", range, from, individually)
         password = ""
     }
@@ -82,11 +82,22 @@ import java.time.YearMonth
             }
         }
     }
+    var dismissedWait by remember { mutableStateOf<String?>(null) }
     val progress = state.rosterSyncProgress
     if (progress != null) {
         RosterSyncProgressScreen(progress, state.canStopWork, cancel = state::stopWork, review = state::stopMatchingAndReview)
+        val minute = progress.waitingMinutes
+        if (minute != null && minute >= 3 && state.canStopWork) {
+            val wait = "${progress.section?.number}/${progress.section?.limit}/$minute"
+            if (dismissedWait != wait) {
+                BrandedAlert(Message("Still waiting for CWP",
+                    "CWP has spent $minute minutes preparing the roster PDF. You can keep waiting. This PDF request times out after five minutes.",
+                    "clock", "Keep waiting", "Cancel sync", cancelAction = state::stopWork)) { dismissedWait = wait }
+            }
+        }
         return
     }
+    SideEffect { dismissedWait = null }
     SheetPage("Sync", "down", close, back = "Cancel") {
         Panel {
             PanelTitle("Crew Web Portal", "globe")
@@ -107,7 +118,14 @@ import java.time.YearMonth
         }
         Panel {
             PanelTitle("Roster history", "calendar")
-            Segments(CwpRange.entries.map { it.label }, range.label, { label -> range = CwpRange.entries.first { it.label == label } })
+            Segments(CwpRange.entries.map { it.label }, range.label,
+                { label -> range = CwpRange.entries.first { it.label == label } },
+                symbols = listOf("clock", "calendar", "backup"))
+            Txt(when (range) {
+                CwpRange.LATEST -> "Downloads the latest published roster period."
+                CwpRange.FROM -> "Downloads roster periods from the selected month."
+                CwpRange.ALL -> "Downloads every roster period available in CWP."
+            }, 13, color = p.muted)
             if (range == CwpRange.FROM) {
                 val today = YearMonth.now()
                 val lower = state.history.number("joinedOn")?.instant()?.day()?.let(YearMonth::from)

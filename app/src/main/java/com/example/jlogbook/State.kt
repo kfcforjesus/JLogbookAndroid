@@ -30,7 +30,8 @@ import java.time.LocalDate
 
 internal data class Message(
     val title: String, val text: String, val symbol: String = "!", val primary: String = "OK",
-    val cancel: String? = null, val action: (() -> Unit)? = null, val destructive: Boolean = false
+    val cancel: String? = null, val action: (() -> Unit)? = null, val destructive: Boolean = false,
+    val cancelAction: (() -> Unit)? = null
 )
 
 internal data class PairDraft(val token: String, val code: String, val expires: Instant, val identifier: String? = null)
@@ -112,6 +113,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         private set
     var importSelection by mutableStateOf<Set<String>?>(null)
     var importReview by mutableStateOf<ImportReview?>(null)
+    var flightAwareFollowUp by mutableStateOf<FlightAwareFollowUp?>(null)
     var revision by mutableStateOf<CwpRevision?>(null)
         private set
     val hasProfile get() = profile.text("fullName").isNotBlank()
@@ -154,13 +156,10 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         preferences.edit().putString("aircraftTypes", JSONArray(customAircraft).toString()).apply()
     }
 
-    fun lastRosterRange() = runCatching { CwpRange.valueOf(preferences.getString("rosterRange", CwpRange.FROM.name)!!) }
-        .getOrDefault(CwpRange.FROM)
-
     fun lastRosterMonth() = preferences.getString("rosterMonth", null) ?: java.time.YearMonth.now().minusMonths(6).toString()
 
-    fun rememberRosterRange(range: CwpRange, month: String) {
-        preferences.edit().putString("rosterRange", range.name).putString("rosterMonth", month).apply()
+    fun rememberRosterMonth(month: String) {
+        preferences.edit().putString("rosterMonth", month).apply()
     }
 
     fun saveGroup(group: JSONObject, removing: Boolean = false) {
@@ -728,9 +727,8 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
             targets.put(item.text("id")).put(json("flights" to item.number("targetFlights")?.toInt(),
                 "minutes" to item.number("targetMinutes")?.toInt()))
         }
-        val mode = when (lastRosterRange()) { CwpRange.FROM -> "fromMonth"; CwpRange.ALL -> "allAvailable"; CwpRange.LATEST -> "latest" }
         return json("groups" to encode(JSONArray(filters)), "targets" to encode(targets), "aircraftTypes" to encode(JSONArray(customAircraft)),
-            "nightMode" to night, "usesCirium" to (providerAccess(Provider.CIRIUM) != null), "rosterMode" to mode,
+            "nightMode" to night, "usesCirium" to (providerAccess(Provider.CIRIUM) != null),
             "rosterStart" to runCatching { java.time.YearMonth.parse(lastRosterMonth()).atDay(1).apple() }.getOrNull())
     }
 
@@ -754,11 +752,6 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         night = restored.optBoolean("nightMode", true)
         val values = preferences.edit().putBoolean("night", night).putString("groups", JSONArray(groups).toString())
             .putString("aircraftTypes", JSONArray(customAircraft).toString())
-        when (restored.text("rosterMode")) {
-            "fromMonth" -> values.putString("rosterRange", CwpRange.FROM.name)
-            "allAvailable" -> values.putString("rosterRange", CwpRange.ALL.name)
-            "latest" -> values.putString("rosterRange", CwpRange.LATEST.name)
-        }
         restored.number("rosterStart")?.instant()?.day()?.let {
             values.putString("rosterMonth", java.time.YearMonth.from(it).toString())
         }
@@ -830,7 +823,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
                 secrets.write("cwp", json("username" to account, "password" to pass))
                 cwpAccount = account
                 importSelection = null
-                importReview = review
+                importReview = review.copy(fromRosterSync = true)
             } catch (pending: CwpRevisionRequired) {
                 secrets.write("cwp", json("username" to account, "password" to pass))
                 cwpAccount = account
@@ -881,6 +874,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         }
         review.opening?.let { next.put("openingBalance", mergeOpeningBalances(book.optJSONObject("openingBalance"), it)) }
         commit(next)
+        if (review.fromRosterSync) flightAwareFollowUp = regoLookup.followUp(entries)
         importReview = null
         importSelection = null
         toast = if (registrationCount == 0) {
@@ -1019,9 +1013,17 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
 
     fun flightAwareKey() = loadSecret("flightaware")?.text("key") ?: error("Save a FlightAware key first.")
 
-    fun saveFlightAwareKey(key: String) = save("FlightAware AeroAPI") {
+    fun saveFlightAwareKey(key: String, onSaved: () -> Unit) = save("FlightAware AeroAPI") {
         require(key.isNotBlank() && key.length <= 400) { "Enter a valid AeroAPI key." }
         secrets.write("flightaware", json("key" to key.trim()))
+        onSaved()
+    }
+
+    fun applyRegistrationSync(matches: List<Entry>, offerFlightAware: Boolean): Int {
+        val (updated, count) = applyRegistrationMatches(book, matches)
+        if (count > 0) commit(updated)
+        if (offerFlightAware) flightAwareFollowUp = regoLookup.followUp(entries)
+        return count
     }
 
     fun saveRegistrations(matches: List<Entry>) = save("Save registration matches") {

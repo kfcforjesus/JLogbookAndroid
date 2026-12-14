@@ -21,6 +21,11 @@ import java.time.ZoneOffset.UTC
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeFormatterBuilder
 import java.util.Locale
+import java.net.SocketTimeoutException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -49,8 +54,34 @@ private val rosterTimeLabel = Regex(
     """(?im)^[ \t]*(?:(?:roster[ \t]+)?time[ \t]+mode[ \t]*:|(?:all[ \t]+)?times[ \t]+(?:are[ \t]+)?(?:shown[ \t]+)?(?:in[ \t]+|:[ \t]*))[ \t\r\n]*(UTC|GMT|Local|LT)\b"""
 )
 
-internal enum class CwpRange(val label: String) { LATEST("Latest"), FROM("From month"), ALL("All available") }
-internal class CwpError(message: String) : Exception(message)
+internal enum class CwpRange(val label: String) { LATEST("Latest"), FROM("From month"), ALL("All history") }
+internal open class CwpError(message: String) : Exception(message)
+private class CwpReportFailure(val reason: String) : CwpError(reason)
+
+internal fun <T> awaitCombinedRosterPdf(minuteMillis: Long = 60_000, waiting: (Int) -> Unit, request: () -> T): T {
+    val executor = Executors.newSingleThreadExecutor()
+    val started = System.nanoTime()
+    val download = executor.submit<T> { request() }
+    try {
+        waiting(0)
+        for (minute in 2..5) {
+            val remaining = TimeUnit.MILLISECONDS.toNanos(minuteMillis * minute) - (System.nanoTime() - started)
+            try {
+                return download.get(remaining.coerceAtLeast(0), TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                if (minute < 5) waiting(minute)
+            } catch (error: ExecutionException) {
+                val failure = error.cause ?: error
+                if (failure !is SocketTimeoutException) throw failure
+                break
+            }
+        }
+        throw CwpReportFailure("CWP did not return the roster PDF within five minutes.")
+    } finally {
+        download.cancel(true)
+        executor.shutdownNow()
+    }
+}
 internal class CwpRevisionRequired(val revision: CwpRevision) : Exception("A roster revision requires acknowledgment.")
 internal data class CwpRevision(val changes: List<RosterChange>?, val timeMode: String?)
 internal data class RosterChange(val old: RosterActivitySnapshot?, val new: RosterActivitySnapshot?) {
@@ -168,7 +199,8 @@ internal class CwpService(private val context: Context, private val transport: T
     private inner class Session {
         private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
 
-        fun read(url: String, fields: Map<String, String>? = null, limit: Int = 2_000_000, prefix: Boolean = false): Pair<URI, Reply> {
+        fun read(url: String, fields: Map<String, String>? = null, limit: Int = 2_000_000, prefix: Boolean = false,
+                 timeout: Int = if (limit > 10_000_000 || prefix) 120_000 else 45_000): Pair<URI, Reply> {
             var next = URI(url)
             var post = fields
             repeat(5) {
@@ -177,8 +209,7 @@ internal class CwpService(private val context: Context, private val transport: T
                 headers["User-Agent"] = "Mozilla/5.0"
                 val bytes = post?.entries?.joinToString("&") { urlEncode(it.key) + "=" + urlEncode(it.value) }?.toByteArray()
                 if (bytes != null) headers["Content-Type"] = "application/x-www-form-urlencoded"
-                val response = transport.call(next.toString(), if (bytes == null) "GET" else "POST", headers, bytes, limit,
-                    if (limit > 10_000_000 || prefix) 120_000 else 45_000, prefix)
+                val response = transport.call(next.toString(), if (bytes == null) "GET" else "POST", headers, bytes, limit, timeout, prefix)
                 if (response.cookies.isNotEmpty()) cookies.put(next, mapOf("Set-Cookie" to response.cookies))
                 if (response.status in listOf(301, 302, 303) && response.location != null) {
                     next = next.resolve(response.location)
@@ -188,16 +219,17 @@ internal class CwpService(private val context: Context, private val transport: T
             throw CwpError("CWP redirected repeatedly. Open the portal and try again.")
         }
 
-        fun report(url: String, limit: Int = 2_000_000, prefix: Boolean = false, expectsPdf: Boolean = false): Reply {
-            val first = checked(read(url, limit = limit, prefix = prefix))
+        fun report(url: String, limit: Int = 2_000_000, prefix: Boolean = false, expectsPdf: Boolean = false,
+                   timeout: Int = if (limit > 10_000_000 || prefix) 120_000 else 45_000): Reply {
+            val first = checked(read(url, limit = limit, prefix = prefix, timeout = timeout))
             if (first.status == 408 || first.status >= 500 || expectsPdf && first.status == 200 && !isPdf(first.bytes)) {
                 Thread.sleep(600)
-                return checked(read(url, limit = limit, prefix = prefix))
+                return checked(read(url, limit = limit, prefix = prefix, timeout = timeout))
             }
             return first
         }
 
-        fun checked(pair: Pair<URI, Reply>): Reply {
+        fun checked(pair: Pair<URI, Reply>, signingIn: Boolean = false): Reply {
             val (url, response) = pair
             if (isPdf(response.bytes)) return response
             val html = response.bytes.toString(Charsets.UTF_8)
@@ -210,9 +242,10 @@ internal class CwpService(private val context: Context, private val transport: T
                 }.getOrDefault(preview) else preview
                 throw CwpRevisionRequired(displayed)
             }
-            if (response.status == 401 || html.contains("_login:ctrlPassword", true) ||
+            if (response.status == 401 || (!signingIn && path == login.lowercase()) || html.contains("_login:ctrlPassword", true) ||
                 "login failed" in body || "invalid credentials" in body) {
-                throw CwpError("CWP rejected the login or the session ended. Check your staff number and password.")
+                if (signingIn) throw CwpError("CWP refused the login. Check your staff number and password.")
+                throw CwpReportFailure("CWP ended the session while preparing the roster.")
             }
             if (response.status == 429) throw CwpError("CWP is limiting requests. Wait a moment and try again.")
             return response
@@ -243,20 +276,7 @@ internal class CwpService(private val context: Context, private val transport: T
 
     fun download(user: String, password: String, range: CwpRange, from: LocalDate?, individually: Boolean,
                  profile: JSONObject, recorded: List<Entry>, progress: (RosterSyncProgress) -> Unit = {}): ImportReview {
-        val session = Session()
-        val loginURL = cwpOrigin + login + "?ReturnUrl=" + urlEncode(reports)
-        val response = session.read(loginURL).second
-        if (response.status != 200) throw CwpError("CWP couldn’t load its sign-in page (HTTP ${response.status}).")
-        val html = response.bytes.toString(Charsets.UTF_8)
-        val form = Regex("<form\\b[^>]*>(.*?)</form>", htmlOptions).findAll(html).map { it.groupValues[1] }
-            .firstOrNull { it.contains("_login:ctrlPassword") } ?: throw CwpError("CWP’s sign-in form is unavailable.")
-        val formFields = Regex("<input\\b[^>]*>", htmlOptions).findAll(form).map { attributes(it.value) }.toList()
-        val required = setOf("__VIEWSTATE", "_login:ctrlUserName", "_login:ctrlPassword", "_login:btnLogin")
-        require(required.all { key -> formFields.any { it["name"] == key } }) { "CWP’s sign-in form has changed." }
-        val fields = formFields.filter { it["type"].equals("hidden", true) || it["name"] == "_login:btnLogin" }
-            .mapNotNull { input -> input["name"]?.let { it to input["value"].orEmpty() } }.toMap() +
-            mapOf("_login:ctrlUserName" to user, "_login:ctrlPassword" to password)
-        session.checked(session.read(loginURL, fields))
+        var session = signIn(user, password)
         val list = session.report(cwpOrigin + reports)
         if (list.status != 200) throw CwpError("CWP couldn’t open Reports (HTTP ${list.status}).")
         val reportsHtml = list.bytes.toString(Charsets.UTF_8)
@@ -300,32 +320,112 @@ internal class CwpService(private val context: Context, private val transport: T
         }
         if (eligible.isEmpty()) throw CwpError("There are no published roster periods from the selected month.")
         val result = mutableListOf<ImportReview>()
-        val batches = if (individually || eligible.size == 1) eligible else listOf(eligible.minOf { it.first } to eligible.maxOf { it.second })
-        for ((index, batch) in batches.withIndex()) {
-            val (first, last) = batch
+        fun readBatch(periods: List<Pair<LocalDate, LocalDate>>, combined: Boolean,
+                      update: (RosterSyncProgress) -> Unit): ImportReview {
+            val first = periods.minOf { it.first }
+            val last = periods.maxOf { it.second }
             val start = if (range == CwpRange.FROM && from != null) maxOf(first, from) else first
             val period = start.format(date) + "-" + last.format(date)
-            val combined = batches.size == 1 && eligible.size > 1
-            progress(if (combined) RosterSyncProgress.combined(eligible.size)
-                else RosterSyncProgress.downloading(index + 1, batches.size))
-            val selection = session.report("$cwpOrigin$perma?perm=per&rosterperiod=$period", prefix = combined)
-            if (selection.status !in 200..299) throw CwpError("CWP couldn’t select roster period $period (HTTP ${selection.status}).")
-            val report = session.report("$cwpOrigin$pdf?apage=perma&rosterTypeMode=perm&RosterDate=$period&getdate=query&rosttype=detailed&ts=" + stamp(),
-                limit = if (combined) 64_000_000 else 10_000_000, expectsPdf = true)
-            if (!isPdf(report.bytes)) throw CwpError(if (combined) "The combined report was unavailable. Try downloading individual periods." else "CWP couldn’t supply the roster PDF.")
-            progress(RosterSyncProgress.Importing)
-            val review = readPdf(report.bytes, profile, recorded, timeMode)
-            if (combined && eligible.any { (a, b) -> review.days.none { it.number("date")?.instant()?.day()?.let { day -> day in a..b } == true } }) {
-                throw CwpError("The combined report omitted roster periods. Try downloading individual periods.")
+            if (combined) update(RosterSyncProgress.combined(periods.size))
+            val selection = try {
+                session.report("$cwpOrigin$perma?perm=per&rosterperiod=$period", prefix = combined)
+            } catch (error: SocketTimeoutException) {
+                if (!combined) throw error
+                throw CwpReportFailure("CWP timed out while selecting the combined roster.")
             }
-            result += review.copy(entries = review.entries.filter { review.reportDates[it.id]?.let { day -> day in start.minusDays(1)..last.plusDays(1) } == true },
+            if (selection.status !in 200..299) {
+                val message = "CWP couldn’t select roster period $period (HTTP ${selection.status})."
+                if (combined) throw CwpReportFailure(message) else throw CwpError(message)
+            }
+            val url = "$cwpOrigin$pdf?apage=perma&rosterTypeMode=perm&RosterDate=$period&getdate=query&rosttype=detailed&ts=" + stamp()
+            val activeSession = session
+            val report = if (combined) awaitCombinedRosterPdf(waiting = { minutes ->
+                update(RosterSyncProgress.waiting(periods.size, minutes))
+            }) {
+                activeSession.report(url, limit = 64_000_000, expectsPdf = true, timeout = 300_000)
+            } else session.report(url, limit = 10_000_000, expectsPdf = true)
+            if (report.status !in 200..299 || !isPdf(report.bytes)) {
+                if (combined) throw CwpReportFailure("CWP did not supply the combined roster PDF.")
+                throw CwpError("CWP couldn’t supply the roster PDF.")
+            }
+            update(RosterSyncProgress.Importing)
+            val review = try {
+                readPdf(report.bytes, profile, recorded, timeMode)
+            } catch (error: Exception) {
+                if (!combined || error !is CwpError && error !is java.io.IOException && error !is IllegalArgumentException) throw error
+                throw CwpReportFailure("CWP returned an unreadable combined roster PDF.")
+            }
+            if (combined && periods.any { (a, b) -> review.coveredRosterDates.none { day -> day in maxOf(a, start)..b } }) {
+                throw CwpReportFailure("The combined CWP PDF omitted one or more roster periods.")
+            }
+            return review.copy(
+                entries = review.entries.filter { review.reportDates[it.id]?.let { day -> day in start..last } == true },
                 days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day in start..last } == true },
-                coveredRosterDates = review.coveredRosterDates.filterTo(mutableSetOf()) { it in start..last })
+                coveredRosterDates = review.coveredRosterDates.filterTo(mutableSetOf()) { it in start..last }
+            )
+        }
+
+        if (individually || eligible.size == 1) {
+            eligible.forEachIndexed { index, period ->
+                progress(RosterSyncProgress.downloading(index + 1, eligible.size))
+                result += readBatch(listOf(period), false, progress)
+            }
+        } else {
+            try {
+                result += readBatch(eligible, true, progress)
+            } catch (initial: CwpReportFailure) {
+                var reason = initial.reason
+                var limit = if (eligible.size > 72) 72 else minOf(24, (eligible.size + 1) / 2)
+                var verified = 0
+                var reconnect = true
+                while (verified < eligible.size) {
+                    val count = result.size + (eligible.size - verified + limit - 1) / limit
+                    val section = RosterSection(result.size + 1, count, verified, eligible.size, limit, reason)
+                    if (reconnect) {
+                        progress(RosterSyncProgress.Connecting.copy(section = section,
+                            title = "Reconnecting to CWP", detail = "Signing in again for the smaller roster PDFs."))
+                        session = signIn(user, password)
+                        reconnect = false
+                    }
+                    val end = minOf(verified + limit, eligible.size)
+                    try {
+                        result += readBatch(eligible.subList(verified, end), true) { update ->
+                            progress(update.copy(section = section, detail = "PDF ${section.number} of ${section.count} · ${update.detail}"))
+                        }
+                        verified = end
+                        progress(RosterSyncProgress.Importing.copy(section = section.copy(verified = verified),
+                            title = "Verifying roster coverage", detail = "PDF ${section.number} of ${section.count} checked."))
+                    } catch (failure: CwpReportFailure) {
+                        if (limit <= 24) throw CwpError("${failure.reason} Try a shorter date range or download individual periods.")
+                        limit = 24
+                        reason = failure.reason
+                        reconnect = true
+                    }
+                }
+            }
         }
         return ImportReview(result.flatMap { it.entries }.distinctBy { it.key }, result.flatMap { it.warnings },
             result.sumOf { it.duplicates }, result.flatMap { it.days }.distinctBy { it.number("date") }, roster = true,
             coveredRosterDates = result.flatMap { it.coveredRosterDates }.toSet(),
             reportDates = result.flatMap { it.reportDates.entries }.associate { it.key to it.value })
+    }
+
+    private fun signIn(user: String, password: String): Session {
+        val session = Session()
+        val loginURL = cwpOrigin + login + "?ReturnUrl=" + urlEncode(reports)
+        val response = session.read(loginURL).second
+        if (response.status != 200) throw CwpError("CWP couldn’t load its sign-in page (HTTP ${response.status}).")
+        val html = response.bytes.toString(Charsets.UTF_8)
+        val form = Regex("<form\\b[^>]*>(.*?)</form>", htmlOptions).findAll(html).map { it.groupValues[1] }
+            .firstOrNull { it.contains("_login:ctrlPassword") } ?: throw CwpError("CWP’s sign-in form is unavailable.")
+        val formFields = Regex("<input\\b[^>]*>", htmlOptions).findAll(form).map { attributes(it.value) }.toList()
+        val required = setOf("__VIEWSTATE", "_login:ctrlUserName", "_login:ctrlPassword", "_login:btnLogin")
+        require(required.all { key -> formFields.any { it["name"] == key } }) { "CWP’s sign-in form has changed." }
+        val fields = formFields.filter { it["type"].equals("hidden", true) || it["name"] == "_login:btnLogin" }
+            .mapNotNull { input -> input["name"]?.let { it to input["value"].orEmpty() } }.toMap() +
+            mapOf("_login:ctrlUserName" to user, "_login:ctrlPassword" to password)
+        session.checked(session.read(loginURL, fields), signingIn = true)
+        return session
     }
 
     private fun stamp() = "tsRM" + java.time.ZonedDateTime.now(ZoneId.of("Australia/Melbourne"))

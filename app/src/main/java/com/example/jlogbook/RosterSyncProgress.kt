@@ -25,7 +25,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -39,6 +47,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 
+internal data class RosterSection(
+    val number: Int, val count: Int, val verified: Int, val total: Int, val limit: Int, val reason: String
+)
+
 internal data class RosterSyncProgress(
     val stage: Int,
     val title: String,
@@ -48,7 +60,9 @@ internal data class RosterSyncProgress(
     val matched: Int = 0,
     val checked: Int = 0,
     val checks: Int = 0,
-    val canReview: Boolean = false
+    val canReview: Boolean = false,
+    val waitingMinutes: Int? = null,
+    val section: RosterSection? = null
 ) {
     companion object {
         val Connecting = RosterSyncProgress(0, "Connecting securely", "Checking the roster periods available in CWP.")
@@ -68,6 +82,11 @@ internal data class RosterSyncProgress(
 
         fun combined(periods: Int) = RosterSyncProgress(
             1, "Downloading combined roster", "Requesting one PDF for $periods CWP roster periods."
+        )
+
+        fun waiting(periods: Int, minutes: Int) = RosterSyncProgress(
+            1, "Waiting for CWP PDF", "Waiting for CWP to return one PDF for $periods roster periods.",
+            waitingMinutes = minutes
         )
     }
 }
@@ -108,10 +127,22 @@ internal data class RosterSyncProgress(
                 }
                 Txt("%d:%02d".format(seconds / 60, seconds % 60), 12, bold = true, color = Color.White)
             }
+            progress.section?.let { section ->
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.inset).padding(12.dp)
+                    .semantics(mergeDescendants = true) {
+                        liveRegion = LiveRegionMode.Polite
+                        progressBarRangeInfo = ProgressBarRangeInfo(section.verified.toFloat(), 0f..section.total.toFloat())
+                    }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PanelTitle("Downloading in sections", "download-doc")
+                    Txt("${section.reason} Sync will use up to ${section.limit} roster periods per PDF.", 13, color = p.muted)
+                    Txt("${section.verified} of ${section.total} roster periods verified", 13, bold = true)
+                    Meter(section.verified.toFloat() / section.total, p.tint, height = 8)
+                }
+            }
             if (progress.flights != null) {
                 RosterRadar(rotation)
                 RegistrationCoverage(progress)
-            } else Canvas(Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(8.dp).clip(CircleShape)
+            } else if (progress.section == null) Canvas(Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(8.dp).clip(CircleShape)
                 .background((if (p.night) Color.White else p.blue).copy(alpha = 0.10f))) {
                 val width = 82.dp.toPx()
                 val eased = ((1 - cos(PI * phase)) / 2).toFloat()
@@ -131,16 +162,18 @@ internal data class RosterSyncProgress(
                     style = MaterialTheme.typography.bodyMedium)
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                RosterStage("CONNECT", "globe", 0, progress, Modifier.weight(1f))
-                RosterStage("DOWNLOAD", "download-doc", 1, progress, Modifier.weight(1f))
-                RosterStage("READ", "import", 2, progress, Modifier.weight(1f))
-                RosterStage("MATCH", "plane", 3, progress, Modifier.weight(1f))
+                if (progress.fromPortal) {
+                    RosterStage("Connect", "globe", 0, progress, Modifier.weight(1f))
+                    RosterStage("Download", "download-doc", 1, progress, Modifier.weight(1f))
+                }
+                RosterStage("Read", "import", 2, progress, Modifier.weight(1f))
+                RosterStage("Match", "plane", 3, progress, Modifier.weight(1f))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ButtonTile(if (canCancel) "Cancel" else "Stopping…", "close",
                     if (progress.canReview) Modifier else Modifier.weight(1f), primary = false, enabled = canCancel, onTap = cancel)
-                if (progress.canReview) ButtonTile("Stop matching & review", "next", Modifier.weight(1f),
-                    primary = false, onTap = review)
+                if (progress.canReview) ButtonTile("Stop matching & review", "close", Modifier.weight(1f),
+                    primary = false, foreground = p.warning, onTap = review)
             }
         }
     }
@@ -149,26 +182,48 @@ internal data class RosterSyncProgress(
 @Composable private fun RosterStage(label: String, icon: String, index: Int, progress: RosterSyncProgress, modifier: Modifier) {
     val p = PaletteNow.current
     val active = index == progress.stage
+    val complete = index < progress.stage
     val tint by animateColorAsState(
         when {
-            active -> if (p.night) Color(0xff399fff) else p.blue
-            progress.fromPortal && index < progress.stage -> p.green
+            active -> p.tint
+            complete -> p.green
             else -> p.muted
         }, tween(260), label = "$label color"
     )
-    val scale by animateFloatAsState(if (active) 1.035f else 1f, tween(260), label = "$label scale")
     val shape = RoundedCornerShape(13.dp)
     Column(
-        modifier.graphicsLayer { scaleX = scale; scaleY = scale }
+        modifier.clearAndSetSemantics {
+            contentDescription = label
+            stateDescription = when { active -> "In progress"; complete -> "Complete"; else -> "Waiting" }
+        }
             .background(tint.copy(alpha = if (active) 0.16f else 0.10f), shape)
             .border(if (active) 1.5.dp else 1.dp, tint.copy(alpha = if (active) 0.58f else 0.18f), shape)
-            .heightIn(min = 58.dp).padding(horizontal = 2.dp, vertical = 6.dp),
+            .heightIn(min = 71.dp).padding(horizontal = 2.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)
     ) {
-        Glyph(icon, tint, Modifier.size(19.dp))
-        Txt(label, 11, bold = true, color = tint)
+        Glyph(if (complete) "check" else icon, tint, Modifier.size(19.dp))
+        if (active) GlowingStageLabel(label, tint, p.night)
+        else Txt(label, 11, bold = true, color = tint, lines = 1)
     }
+}
+
+@Composable private fun GlowingStageLabel(label: String, tint: Color, night: Boolean) {
+    val motion = rememberInfiniteTransition(label = "Stage label glow")
+    val phase by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(2150, easing = LinearEasing)),
+        label = "Sweep across letters")
+    var width by remember { mutableIntStateOf(0) }
+    val center = (-0.32f + 1.64f * phase) * width
+    val halfBand = 0.2f * width
+    val edge = if (night) Color.Cyan else Color(0xff2268df)
+    val peak = if (night) Color.White else Color(0xff08247d)
+    val modifier = Modifier.onSizeChanged { width = it.width }
+    if (width == 0) Txt(label, 11, modifier, bold = true, color = tint, lines = 1)
+    else Text(label, modifier, maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(
+        brush = Brush.horizontalGradient(listOf(tint, edge, peak, edge, tint), center - halfBand, center + halfBand),
+        shadow = Shadow(tint.copy(alpha = if (night) 0.45f else 0.22f), blurRadius = 5f),
+        fontFamily = Font, fontWeight = FontWeight.SemiBold, fontSize = 11.sp, lineHeight = 13.75.sp
+    ))
 }
 
 @Composable private fun RegistrationCoverage(progress: RosterSyncProgress) {

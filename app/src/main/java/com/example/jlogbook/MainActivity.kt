@@ -219,6 +219,7 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
         activity.back = {
             when {
                 state.message != null -> { state.message = null; true }
+                state.flightAwareFollowUp != null -> { state.flightAwareFollowUp = null; true }
                 state.revision != null -> { state.clearRevision(); true }
                 state.busy != null -> { state.stopWork(); true }
                 current != null -> { back(); true }
@@ -334,6 +335,11 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
                     }
                     if (state.canStopWork) ButtonTile("Stop", primary = false, onTap = state::stopWork)
                 }
+            }
+        }
+        state.flightAwareFollowUp?.let { summary ->
+            FlightAwareGuide(summary, state, activity, inRegoSync = current?.name == "rego") {
+                state.flightAwareFollowUp = null
             }
         }
         state.message?.let { BrandedAlert(it) { state.message = null } }

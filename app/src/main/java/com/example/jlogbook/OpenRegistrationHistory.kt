@@ -16,6 +16,9 @@ import java.time.ZoneOffset.UTC
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 import java.util.Locale
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 internal data class RadioReport(val number: String, val registration: String, val received: Instant,
                                 val origin: String, val destination: String)
@@ -30,6 +33,7 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
     private val firstRightAdsb = LocalDate.of(2012, 12, 8)
     private val firstRadio = LocalDate.of(2006, 1, 1)
     private val lastLegacyRight = LocalDate.of(2016, 12, 31)
+    private var lastNetworkRequest = 0L
     private val bundledStart = Instant.parse("2023-02-16T00:00:00Z")
 
     fun acars(entries: List<Entry>, airport: (String) -> String, competing: List<Entry> = entries,
@@ -39,12 +43,15 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
             normalizeNumber(entry.number).matches(Regex("JQ[0-9]{1,4}")) && normalizeNumber(entry.number) == archiveNumber(entry.number) }
         val batches = pool.groupBy { normalizeNumber(it.number) to Math.floorDiv(it.off!!.atOffset(UTC).toLocalDate().toEpochDay(), 90) }
         val related = competing.groupBy { normalizeNumber(it.number) }
-        return searchBatches(batches.entries, progress) { (pair, sectors) ->
+        val sorted = batches.entries.sortedByDescending { (_, sectors) -> sectors.maxOf { it.on!! } }
+        return searchRadioBatches(sorted, progress) { (pair, sectors) ->
             val (code, bucket) = pair
-            val before = LocalDate.ofEpochDay(bucket * 90)
-            val after = maxOf(before.plusDays(89), sectors.maxOf { it.on!!.atOffset(UTC).toLocalDate() })
+            val first = LocalDate.ofEpochDay(bucket * 90)
+            val last = maxOf(first.plusDays(89), sectors.maxOf { it.on!!.atOffset(UTC).toLocalDate() })
+            val neededFrom = sectors.minOf { it.off!!.atOffset(UTC).toLocalDate() }
+            val neededThrough = sectors.maxOf { it.on!!.atOffset(UTC).toLocalDate() }
             val number = "JQ" + code.drop(2).padStart(4, '0')
-            val reports = readAcars(number, before, after)
+            val reports = readAcarsWindow(number, first, last, neededFrom, neededThrough)
             sectors.mapNotNull { sector ->
                 val start = sector.off!!
                 val end = sector.on!!
@@ -65,13 +72,32 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
         }
     }
 
-    private fun readAcars(number: String, first: LocalDate, last: LocalDate): List<RadioReport> {
+    // Reuses the cached full range or requests the days spanned by the pilot's flights.
+    private fun readAcarsWindow(number: String, first: LocalDate, last: LocalDate,
+                                neededFrom: LocalDate, neededThrough: LocalDate): List<RadioReport> {
+        if (first == neededFrom && last == neededThrough) return readAcars(number, first, last)
+        try {
+            return readAcars(number, first, last, cacheOnly = true)
+        } catch (_: CacheMiss) {
+            // Fetch the shorter range when any page of the full range is absent.
+        } catch (_: IllegalStateException) {
+            // A malformed full-range cache should not prevent a new narrow search.
+        }
+        return try {
+            readAcars(number, neededFrom, neededThrough)
+        } catch (_: IllegalStateException) {
+            readAcars(number, first, last)
+        }
+    }
+
+    private fun readAcars(number: String, first: LocalDate, last: LocalDate, cacheOnly: Boolean = false): List<RadioReport> {
         val form = "https://www.acarsd.org/database-search.php?search=1&flight=$number&from=$first&to=$last"
         val seen = mutableSetOf<String>()
         val rows = mutableListOf<RadioReport>()
         var pageURL = form
         repeat(61) {
-            val raw = read(pageURL, "GET", mapOf("Accept" to "text/html"), null, 300_000, ttl = 30 * 86_400_000L)
+            val raw = read(pageURL, "GET", mapOf("Accept" to "text/html"), null, 300_000, ttl = 30 * 86_400_000L,
+                cacheOnly = cacheOnly)
             val html = Jsoup.parse(raw.toString(Charsets.UTF_8))
             val tags = html.select("span").map { it.text() }.toSet()
             val heading = html.select("h2").map { it.text() }.firstNotNullOfOrNull {
@@ -173,13 +199,48 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
 
     private fun freshness(day: LocalDate): Long = if (day >= LocalDate.now(sydney).minusDays(2)) 900_000 else 30 * 86_400_000L
 
+    // Keeps up to three radio searches in flight and publishes each result as it completes.
+    private fun <T> searchRadioBatches(batches: List<T>, progress: (List<Entry>, Int, Int) -> Unit,
+                                       load: (T) -> List<Entry>): List<Entry> {
+        if (batches.isEmpty()) return emptyList()
+        val executor = Executors.newFixedThreadPool(minOf(3, batches.size))
+        val jobs = ExecutorCompletionService<Result<List<Entry>>>(executor)
+        val pending = batches.iterator()
+        val matches = mutableListOf<Entry>()
+        fun startNext() {
+            if (pending.hasNext()) {
+                val query = pending.next()
+                jobs.submit { runCatching { load(query) } }
+            }
+        }
+        return try {
+            repeat(minOf(3, batches.size)) { startNext() }
+            var failures = 0
+            for (completed in 1..batches.size) {
+                val completedQuery = jobs.take().get()
+                val error = completedQuery.exceptionOrNull()
+                if (error is CancellationException || error is InterruptedException) throw error
+                if (error is ArchiveUnavailable) break
+                val found = completedQuery.getOrNull()
+                if (found != null) {
+                    matches += found
+                    failures = 0
+                } else if (++failures >= 2) break
+                progress(found.orEmpty(), completed, batches.size)
+                startNext()
+            }
+            matches
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     private fun <T, R> searchBatches(batches: Collection<T>, progress: (List<R>, Int, Int) -> Unit = { _, _, _ -> },
                                      load: (T) -> List<R>): List<R> {
         val results = mutableListOf<R>()
         var failures = 0
         for ((index, batch) in batches.withIndex()) {
             if (Thread.currentThread().isInterrupted) throw CancellationException()
-            if (index > 0) Thread.sleep(350)
             try {
                 val found = load(batch)
                 results += found
@@ -201,12 +262,22 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
         key to URLDecoder.decode(value, "UTF-8")
     }.toMap()
 
-    private fun read(url: String, method: String, headers: Map<String, String>, body: ByteArray?, limit: Int, ttl: Long): ByteArray {
+    // Paces outbound requests while allowing cached archive pages to be read immediately.
+    @Synchronized private fun paceNetwork() {
+        val wait = TimeUnit.MILLISECONDS.toNanos(350) - (System.nanoTime() - lastNetworkRequest)
+        if (wait > 0) TimeUnit.NANOSECONDS.sleep(wait)
+        lastNetworkRequest = System.nanoTime()
+    }
+
+    private fun read(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                     limit: Int, ttl: Long, cacheOnly: Boolean = false): ByteArray {
         val cacheKey = digest(url.toByteArray() + (body ?: ByteArray(0))).hex()
         val file = AtomicFile(File(cache, cacheKey))
         if (file.baseFile.exists() && System.currentTimeMillis() - file.baseFile.lastModified() < ttl) {
             runCatching { file.openRead().use { it.readBounded(limit) } }.getOrNull()?.let { return it }
         }
+        if (cacheOnly) throw CacheMiss()
+        paceNetwork()
         val response = transport.call(url, method, headers, body, limit, timeout = 12_000)
         if (response.status in setOf(403, 429, 503)) throw ArchiveUnavailable()
         check(response.status == 200)
@@ -225,6 +296,7 @@ internal class OpenRegistrationHistory(context: Context, private val transport: 
     }
 
     private class ArchiveUnavailable : Exception()
+    private class CacheMiss : Exception()
 }
 
 private val routeAirports = mapOf(

@@ -372,7 +372,12 @@ internal val inputTextStyle = TextStyle(fontSize = 15.sp, fontFamily = Font)
                     onDismiss()
                     alert.action?.invoke()
                 }
-                alert.cancel?.let { ButtonTile(it, primary = false, onTap = onDismiss) }
+                alert.cancel?.let { title ->
+                    ButtonTile(title, primary = false) {
+                        onDismiss()
+                        alert.cancelAction?.invoke()
+                    }
+                }
             }
         }
     }

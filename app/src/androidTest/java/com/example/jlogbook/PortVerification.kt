@@ -667,6 +667,95 @@ class PortVerification {
         assertEquals(listOf("GET" to loginPath, "POST" to loginPath, "GET" to revisionPath), requests)
     }
 
+    @Test fun combinedRosterRetriesSeventyTwoThenTwentyFourPeriodsAndKeepsVerifiedCoverage() {
+        val firstMonth = LocalDate.of(2016, 1, 1)
+        val periods = (0L until 100L).map { firstMonth.plusMonths(it) }
+        val basic = java.time.format.DateTimeFormatter.BASIC_ISO_DATE
+        val printed = java.time.format.DateTimeFormatter.ofPattern("ddMMMyy", java.util.Locale.US)
+        val requested = mutableListOf<Int>()
+        val verified = mutableListOf<Int>()
+        var logins = 0
+        fun pdf(months: List<LocalDate>): ByteArray {
+            val document = android.graphics.pdf.PdfDocument()
+            val ink = android.graphics.Paint().apply { textSize = 8f }
+            months.forEachIndexed { index, month ->
+                val page = document.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(612, 792, index + 1).create())
+                page.canvas.drawText("SYD", 40f, 57f, ink)
+                page.canvas.drawText(month.format(printed).uppercase(java.util.Locale.US), 267f, 57f, ink)
+                page.canvas.drawText("01" + month.dayOfWeek.name.take(3), 42f, 134f, ink)
+                page.canvas.drawText("OFF", 114f, 134f, ink)
+                document.finishPage(page)
+            }
+            return java.io.ByteArrayOutputStream().also { document.writeTo(it); document.close() }.toByteArray()
+        }
+        val login = "/CWP_WA/CWPLogin.aspx"
+        val reports = "/CWP_WA/CWP_Reports.aspx"
+        val form = """<form><input name="__VIEWSTATE" type="hidden" value="test"/>
+            <input name="_login:ctrlUserName"/><input name="_login:ctrlPassword"/>
+            <input name="_login:btnLogin" type="submit" value="Login"/></form>"""
+        val selector = periods.joinToString("", "<select name='dropPerma'>", "</select>") {
+            "<option value='${it.format(basic)}-${it.plusMonths(1).minusDays(1).format(basic)}'>Month</option>"
+        }
+        val transport = object : Transport() {
+            override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                              limit: Int, timeout: Int, prefixOnly: Boolean): Reply {
+                val request = java.net.URI(url)
+                return when (request.path) {
+                    login -> if (method == "POST") {
+                        logins++
+                        Reply(302, byteArrayOf(), reports)
+                    } else Reply(200, form.toByteArray())
+                    reports -> Reply(200, selector.toByteArray())
+                    "/CWP_WA/CWP_MySettings.aspx" ->
+                        Reply(200, "<table><tr><td>Roster time mode</td><td>UTC</td></tr></table>".toByteArray())
+                    "/CWP_WA/CWP_Perma.aspx" -> Reply(200, byteArrayOf())
+                    "/CWP_WA/CWP_WindowRosterPDF.aspx" -> {
+                        assertEquals(300_000, timeout)
+                        val dates = request.query.substringAfter("RosterDate=").substringBefore('&').split('-')
+                        val start = LocalDate.parse(dates.first(), basic)
+                        val end = LocalDate.parse(dates.last(), basic)
+                        val selected = periods.filter { it in start..end }
+                        requested += selected.size
+                        if (selected.size in listOf(100, 28)) Reply(302, byteArrayOf(), login)
+                        else Reply(200, pdf(selected))
+                    }
+                    else -> throw AssertionError("Unexpected fixture request")
+                }
+            }
+        }
+        val review = CwpService(context, transport).download("fixture", "test", CwpRange.ALL, null, false,
+            JSONObject(), emptyList()) { it.section?.let { section -> verified += section.verified } }
+        assertEquals(listOf(100, 72, 28, 24, 4), requested)
+        assertEquals(3, logins)
+        assertEquals(periods.toSet(), review.coveredRosterDates)
+        assertEquals(listOf(0, 72, 96, 100), verified.distinct())
+    }
+
+    @Test fun combinedPdfReportsWaitsAndStopsAtTheDeadline() {
+        val minutes = mutableListOf<Int>()
+        val error = assertThrows(CwpError::class.java) {
+            awaitCombinedRosterPdf(minuteMillis = 30, waiting = { minutes += it }) {
+                Thread.sleep(5000)
+            }
+        }
+        assertTrue(error.message.orEmpty().contains("five minutes"))
+        assertEquals(listOf(0, 2, 3, 4), minutes)
+    }
+
+    @Test fun flightAwareFollowUpCountsOnlyEligibleSavedFlightDates() {
+        val now = java.time.Instant.parse("2026-01-05T00:00:00Z")
+        fun missing(id: String, date: String) = Entry(false, sample().raw.copy()
+            .put("id", id).put("registration", "").put("loggedBlock", json("date" to LocalDate.parse(date).apple(), "minutes" to 60)))
+        val older = (1..50).map { missing("older-$it", "2010-01-05") }
+        val eligible = missing("eligible", "2017-09-30")
+        val recent = missing("recent", "2026-01-04")
+        val future = missing("future", "2026-01-06")
+        val lookup = RegistrationLookup(context)
+        assertNull(lookup.followUp(older + listOf(recent, future), now))
+        assertEquals(FlightAwareFollowUp(51, 1), lookup.followUp(older + listOf(eligible, recent, future), now))
+        assertEquals(FlightAwareFollowUp(51, 0), lookup.followUp(older + missing("older-51", "2006-01-05"), now))
+    }
+
     @Test fun rosterOverlapKeepsImportedCreditAndAddsCrewWithoutDuplicatingEntry() {
         val existing = sample()
         val start = java.time.Instant.parse("2025-09-13T02:30:00Z")

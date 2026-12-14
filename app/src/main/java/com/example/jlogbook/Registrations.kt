@@ -309,6 +309,7 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
                               automatic: Boolean, now: Instant, onProgress: (RegistrationProgress) -> Unit = {}): List<Entry> {
         val original = entries.filterNot(Entry::simulator).distinctBy(Entry::id)
         val flights = original.associateBy(Entry::id).toMutableMap()
+        val byNumber = original.groupBy { normalizeNumber(it.number) }
         val targetIDs = wanted.map(Entry::id).toSet()
         val blocked = mutableSetOf<String>()
         fun missing() = flights.values.filter {
@@ -338,33 +339,43 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
             operating.map(Entry::registration).filter(String::isNotBlank).distinct().singleOrNull()?.let { setRegistration(gate, it) }
         })
         mark(directlyMatched(flights.values.toList(), localArchive + bundledEvidence(candidates)))
-        update(RegistrationStage.ADSB)
-        val tracks = mutableListOf<Movement>()
-        trackEvidence(missing()) { batch, records, completed, total ->
-            tracks.addAll(records)
-            val relatedNumbers = batch.map { normalizeNumber(it.number) }.toSet()
-            val batchIDs = batch.map(Entry::id).toSet()
-            val cohort = flights.values.filter { normalizeNumber(it.number) in relatedNumbers }
-            val unresolved = mutableSetOf<String>()
-            val matches = directlyMatched(cohort, records, unresolved).filter { it.id in batchIDs }
-            blocked.addAll(unresolved.intersect(batchIDs))
-            mark(matches)
-            update(RegistrationStage.ADSB, completed, total)
+        val bundledStart = Instant.parse("2023-02-16T00:00:00Z")
+        val coverage by lazy { trackCoverage(now) }
+        fun checkTracks(targets: List<Entry>) {
+            if (targets.isEmpty()) return
+            update(RegistrationStage.ADSB)
+            val dates = coverage ?: return
+            val tracks = mutableListOf<Movement>()
+            trackEvidence(targets, dates) { batch, records, completed, total ->
+                tracks.addAll(records)
+                val relatedNumbers = batch.map { normalizeNumber(it.number) }.toSet()
+                val batchIDs = batch.map(Entry::id).toSet()
+                val cohort = relatedNumbers.flatMap { number -> byNumber[number].orEmpty().map { flights.getValue(it.id) } }
+                val unresolved = mutableSetOf<String>()
+                val matches = directlyMatched(cohort, records, unresolved).filter { it.id in batchIDs }
+                blocked.addAll(unresolved.intersect(batchIDs))
+                mark(matches)
+                update(RegistrationStage.ADSB, completed, total)
+            }
+            if (tracks.isNotEmpty()) mark(directlyMatched(flights.values.toList(), tracks))
         }
-        if (tracks.isNotEmpty()) mark(directlyMatched(flights.values.toList(), tracks))
+        checkTracks(missing().filter { it.off!! >= bundledStart })
+        val radio = missing().filter { it.off!! < bundledStart && !isReturnToGate(it.number) }
+        if (radio.isNotEmpty()) {
+            update(RegistrationStage.RADIO)
+            val reports = publicSources.acars(radio, ::airport, competing = flights.values.toList()) { matches, completed, total ->
+                mark(matches)
+                update(RegistrationStage.RADIO, completed, total)
+            }
+            mark(reports)
+        }
+        checkTracks(missing().filter { it.off!! < bundledStart })
         update(RegistrationStage.SYDNEY)
         val regional = missing().filter { airport(it.origin) == "YSSY" || airport(it.destination) == "YSSY" }
         val sydney = publicSources.sixteenRight(regional) { completed, total ->
             update(RegistrationStage.SYDNEY, completed, total)
         }
         mark(directlyMatched(flights.values.toList(), sydney, blocked))
-        update(RegistrationStage.RADIO)
-        val radio = missing().filterNot { isReturnToGate(it.number) }
-        val reports = publicSources.acars(radio, ::airport, competing = flights.values.toList()) { matches, completed, total ->
-            mark(matches)
-            update(RegistrationStage.RADIO, completed, total)
-        }
-        mark(reports)
         rawHistory.lookup(missing(), flights.values.toList(), ::position, ::airport, ::rosterDate, now) { matches, completed, total ->
             mark(matches)
             update(RegistrationStage.RAW, completed, total)
@@ -373,32 +384,35 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
         return found.values.toList()
     }
 
-    private fun trackEvidence(entries: List<Entry>, deliver: (List<Entry>, List<Movement>, Int, Int) -> Unit) {
-        val candidates = entries.filter { !it.simulator && it.registration.isBlank() && it.on != null &&
-            it.off != null && normalizeNumber(it.number).matches(Regex("JQ[0-9]{1,4}")) }
-        if (candidates.isEmpty()) return
+    private val adsbRoot = "https://adsb.aero/api/v1"
+    private val adsbHeaders = mapOf("Accept" to "application/json", "Content-Type" to "application/json")
 
-        val root = "https://adsb.aero/api/v1"
-        val headers = mapOf("Accept" to "application/json", "Content-Type" to "application/json")
-        val coverage = try {
-            val reply = transport.call("$root/data-range", "GET", headers, limit = 1_000_000, timeout = 10_000)
-            if (reply.status != 200) return
+    private fun trackCoverage(now: Instant): Pair<Instant, Instant>? = try {
+        val reply = transport.call("$adsbRoot/data-range", "GET", adsbHeaders, limit = 1_000_000, timeout = 10_000)
+        if (reply.status != 200) null else {
             val body = reply.document()
             val first = LocalDate.parse(body.text("first_date")).atStartOfDay(UTC).toInstant()
             val afterLast = LocalDate.parse(body.text("last_date")).plusDays(1).atStartOfDay(UTC).toInstant()
-            first to minOf(afterLast, Instant.now())
-        } catch (_: IllegalArgumentException) {
-            return
-        } catch (_: java.time.DateTimeException) {
-            return
-        } catch (_: java.io.IOException) {
-            return
-        } catch (_: org.json.JSONException) {
-            return
+            first to minOf(afterLast, now)
         }
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: java.time.DateTimeException) {
+        null
+    } catch (_: java.io.IOException) {
+        null
+    } catch (_: org.json.JSONException) {
+        null
+    }
+
+    private fun trackEvidence(entries: List<Entry>, coverage: Pair<Instant, Instant>,
+                              deliver: (List<Entry>, List<Movement>, Int, Int) -> Unit) {
+        val candidates = entries.filter { !it.simulator && it.registration.isBlank() && it.on != null &&
+            it.off != null && normalizeNumber(it.number).matches(Regex("JQ[0-9]{1,4}")) }
+        if (candidates.isEmpty()) return
         val (first, last) = coverage
         val inRange = candidates.filter { it.off!! < last && it.on!! > first }
-        val batches = inRange.groupBy { it.off!!.atOffset(UTC).toLocalDate() }.values.flatMap { day ->
+        val batches = inRange.groupBy { it.off!!.atOffset(UTC).toLocalDate() }.toSortedMap(reverseOrder()).values.flatMap { day ->
             day.groupBy { normalizeNumber(it.number) }.values.chunked(12).map { it.flatten() }
         }
         val executor = Executors.newFixedThreadPool(3)
@@ -427,7 +441,7 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
                         }
                         val request = json("match" to json("or" to JSONArray(filters)), "start_from" to from.toString(),
                             "end_date" to until.toString(), "window_days" to 7, "limit" to 160, "include_path" to false)
-                        archivePages(root, headers, request, numbers)
+                        archivePages(adsbRoot, adsbHeaders, request, numbers)
                     })
                 }
                 for ((batch, response) in group.zip(responses)) {
@@ -481,12 +495,31 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
 
     fun quote(entries: List<Entry>): Int = queries(entries).size
 
-    private fun queries(entries: List<Entry>) = entries.filter { !it.simulator && (it.off?.let { start -> start >= Instant.parse("2011-01-01T00:00:00Z") } == true) &&
-        normalizeNumber(it.number).matches(Regex("[A-Z]{2}[0-9]{1,4}")) }.groupBy { entry ->
-        val zone = zones.text(entry.origin).takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: UTC
-        val day = requireNotNull(entry.off).atZone(zone).toLocalDate()
-        Triple(normalizeNumber(entry.number), day.atStartOfDay(zone).toInstant(), day.plusDays(1).atStartOfDay(zone).toInstant())
-    }.filterValues { items -> items.any { it.registration.isBlank() } }
+    fun followUp(entries: List<Entry>, now: Instant = Instant.now()): FlightAwareFollowUp? {
+        val cutoff = now.minus(2, ChronoUnit.DAYS)
+        val missing = entries.filter { flight ->
+            flight.registration.isBlank() && completed(flight, now) &&
+                (flight.on ?: flight.date?.atStartOfDay(UTC)?.toInstant())?.let { it <= cutoff } == true
+        }.distinctBy(Entry::id)
+        if (missing.size <= 50) return null
+        return FlightAwareFollowUp(missing.size, queries(missing, now).values.flatten().distinctBy(Entry::id).size)
+    }
+
+    private fun completed(entry: Entry, now: Instant) =
+        !entry.simulator && entry.block > 0 && if (entry.off != null) entry.on?.let { it <= now } == true
+        else entry.date?.let { it < now.atOffset(UTC).toLocalDate() } == true
+
+    private fun queries(entries: List<Entry>, now: Instant = Instant.now()) = entries.asSequence().mapNotNull { entry ->
+        if (!completed(entry, now)) return@mapNotNull null
+        val number = normalizeNumber(entry.number)
+        if (!number.matches(Regex("[A-Z]{2}[0-9]{1,4}"))) return@mapNotNull null
+        val zone = zones.text(iataByICAO[entry.origin] ?: entry.origin)
+            .takeIf(String::isNotBlank)?.let(ZoneId::of) ?: return@mapNotNull null
+        val earliest = LocalDate.of(2011, 1, 1)
+        val day = entry.off?.atZone(zone)?.toLocalDate() ?: entry.date ?: return@mapNotNull null
+        if (day < earliest) return@mapNotNull null
+        Triple(number, day.atStartOfDay(zone).toInstant(), day.plusDays(1).atStartOfDay(zone).toInstant()) to entry
+    }.groupBy({ it.first }, { it.second }).filterValues { items -> items.any { it.registration.isBlank() } }
 
     fun flightAware(entries: List<Entry>, key: String): List<Entry> {
         require(key.isNotBlank()) { "Enter a FlightAware AeroAPI key." }
@@ -512,11 +545,8 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
                         listOf("code", "code_icao", "code_iata").any { airport(result.objectValue("origin").text(it)) == airport(flight.origin) } &&
                         listOf("actual_out", "actual_off").mapNotNull { parseMovementInstant(result.opt(it)) }
                             .firstOrNull()?.let { actual ->
-                                if (isReturnToGate(flight.number)) {
-                                    val zone = zones.text(iataByICAO[flight.origin] ?: flight.origin)
-                                        .takeIf(String::isNotBlank)?.let(ZoneId::of) ?: ZoneId.of("Australia/Melbourne")
-                                    actual.atZone(zone).toLocalDate() == rosterDate(flight)
-                                } else abs(actual.epochSecond - requireNotNull(flight.off).epochSecond) <= 45 * 60
+                                actual >= start && actual < end && (isReturnToGate(flight.number) ||
+                                    flight.off?.let { abs(actual.epochSecond - it.epochSecond) <= 45 * 60 } != false)
                             } == true
                 }.map { registration(it.text("registration")) }.filter(String::isNotBlank).distinct()
                 if (registrations.size == 1) results += setRegistration(flight, registrations.single())
@@ -564,8 +594,9 @@ internal fun setRegistration(entry: Entry, value: String): Entry {
     val p = PaletteNow.current
     var matches by remember { mutableStateOf(emptyList<Entry>()) }
     var archive by remember { mutableStateOf<List<Movement>>(emptyList()) }
-    var apiKey by remember { mutableStateOf("") }
-    var savedKey by remember { mutableStateOf(state.hasFlightAwareKey()) }
+    var freeMatches by remember { mutableStateOf<Int?>(null) }
+    var paidMatches by remember { mutableStateOf<Int?>(null) }
+    var savedKey by remember(state.flightAwareFollowUp) { mutableStateOf(state.hasFlightAwareKey()) }
     val count = state.entries.count { !it.simulator && it.registration.isBlank() && it.block > 0 }
     LaunchedEffect(Unit) { archive = state.io { state.registrationArchive() } }
     SheetPage("Rego Sync", "plane", close) {
@@ -574,10 +605,13 @@ internal fun setRegistration(entry: Entry, value: String): Entry {
             ValueRow("Completed flights without a registration", count.toString())
             ButtonTile("Find missing registrations", "search", enabled = count > 0) {
                 state.work("Looking up registrations…", cancellable = true) {
-                    matches = state.io { lookup.openArchive(state.entries, archive) }
-                    if (matches.isEmpty()) state.toast = "No new registrations found"
+                    val found = state.io { lookup.openArchive(state.entries, archive) }
+                    matches = emptyList()
+                    freeMatches = state.applyRegistrationSync(found, offerFlightAware = true)
+                    if (freeMatches == 0) state.toast = "No new registrations found"
                 }
             }
+            freeMatches?.let { ValueRow("Registrations saved", it.toString()) }
         }
         Panel {
             PanelTitle("Archive files", "backup")
@@ -594,20 +628,21 @@ internal fun setRegistration(entry: Entry, value: String): Entry {
         }
         Panel {
             PanelTitle("FlightAware AeroAPI", "globe")
-            if (savedKey) ValueRow("AeroAPI key", "Saved")
-            Input("AeroAPI key", apiKey, { apiKey = it }, secret = true)
-            if (apiKey.isNotBlank()) ButtonTile("Save AeroAPI key", primary = false) {
-                state.saveFlightAwareKey(apiKey); apiKey = ""; savedKey = true
-            }
-            ButtonTile("Check remaining flights", "search", primary = false, enabled = savedKey && count > 0) {
-                val requests = lookup.quote(state.entries)
+            key(savedKey) { FlightAwareSetup(state, activity) { savedKey = true } }
+            paidMatches?.let { ValueRow("FlightAware registrations saved", it.toString()) }
+            ButtonTile("Run paid FlightAware lookup", "search", primary = false, enabled = savedKey && count > 0) {
+                val entries = state.entries
+                val requests = lookup.quote(entries)
                 if (requests == 0) state.toast = "No eligible FlightAware requests"
                 else state.message = Message("Run FlightAware lookup?", "FlightAware may bill up to $requests result pages to your AeroAPI account.",
                     "plane", "Run paid lookup", "Cancel", {
                         state.work("Matching flights with FlightAware…") {
+                            check(state.entries == entries) { "Your logbook changed. Review the updated lookup estimate and try again." }
                             val key = state.flightAwareKey()
-                            matches = state.io { lookup.flightAware(state.entries, key) }
-                            if (matches.isEmpty()) state.toast = "No matching registrations found"
+                            val found = state.io { lookup.flightAware(entries, key) }
+                            matches = emptyList()
+                            paidMatches = state.applyRegistrationSync(found, offerFlightAware = false)
+                            if (paidMatches == 0) state.toast = "No matching registrations found"
                         }
                     })
             }
