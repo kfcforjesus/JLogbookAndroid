@@ -220,9 +220,9 @@ internal class CwpService(private val context: Context, private val transport: T
         }
 
         fun report(url: String, limit: Int = 2_000_000, prefix: Boolean = false, expectsPdf: Boolean = false,
-                   timeout: Int = if (limit > 10_000_000 || prefix) 120_000 else 45_000): Reply {
+                   timeout: Int = if (limit > 10_000_000 || prefix) 120_000 else 45_000, retry: Boolean = true): Reply {
             val first = checked(read(url, limit = limit, prefix = prefix, timeout = timeout))
-            if (first.status == 408 || first.status >= 500 || expectsPdf && first.status == 200 && !isPdf(first.bytes)) {
+            if (retry && (first.status == 408 || first.status >= 500 || expectsPdf && first.status == 200 && !isPdf(first.bytes))) {
                 Thread.sleep(600)
                 return checked(read(url, limit = limit, prefix = prefix, timeout = timeout))
             }
@@ -342,7 +342,7 @@ internal class CwpService(private val context: Context, private val transport: T
             val report = if (combined) awaitCombinedRosterPdf(waiting = { minutes ->
                 update(RosterSyncProgress.waiting(periods.size, minutes))
             }) {
-                activeSession.report(url, limit = 64_000_000, expectsPdf = true, timeout = 300_000)
+                activeSession.report(url, limit = 64_000_000, expectsPdf = true, timeout = 300_000, retry = false)
             } else session.report(url, limit = 10_000_000, expectsPdf = true)
             if (report.status !in 200..299 || !isPdf(report.bytes)) {
                 if (combined) throw CwpReportFailure("CWP did not supply the combined roster PDF.")
@@ -355,9 +355,6 @@ internal class CwpService(private val context: Context, private val transport: T
                 if (!combined || error !is CwpError && error !is java.io.IOException && error !is IllegalArgumentException) throw error
                 throw CwpReportFailure("CWP returned an unreadable combined roster PDF.")
             }
-            if (combined && periods.any { (a, b) -> review.coveredRosterDates.none { day -> day in maxOf(a, start)..b } }) {
-                throw CwpReportFailure("The combined CWP PDF omitted one or more roster periods.")
-            }
             return review.copy(
                 entries = review.entries.filter { review.reportDates[it.id]?.let { day -> day in start..last } == true },
                 days = review.days.filter { it.number("date")?.instant()?.day()?.let { day -> day in start..last } == true },
@@ -365,49 +362,67 @@ internal class CwpService(private val context: Context, private val transport: T
             )
         }
 
-        if (individually || eligible.size == 1) {
-            eligible.forEachIndexed { index, period ->
-                progress(RosterSyncProgress.downloading(index + 1, eligible.size))
-                result += readBatch(listOf(period), false, progress)
+        val missing = mutableListOf<Pair<LocalDate, LocalDate>>()
+        var recovered = 0
+        var attempted = 0
+        var reason = "Downloading the missing roster periods."
+        var reconnect = false
+
+        fun fetch(batch: List<Pair<LocalDate, LocalDate>>, overall: Boolean, combined: Boolean) {
+            val section = RosterSection(attempted + 1, attempted + (eligible.size - recovered - missing.size +
+                batch.size - 1) / batch.size, recovered, eligible.size, batch.size, reason)
+            val update: (RosterSyncProgress) -> Unit = { value ->
+                progress(if (overall) value.copy(section = section) else value)
             }
-        } else {
-            try {
-                result += readBatch(eligible, true, progress)
-            } catch (initial: CwpReportFailure) {
-                var reason = initial.reason
-                var limit = if (eligible.size > 72) 72 else minOf(24, (eligible.size + 1) / 2)
-                var verified = 0
-                var reconnect = true
-                while (verified < eligible.size) {
-                    val count = result.size + (eligible.size - verified + limit - 1) / limit
-                    val section = RosterSection(result.size + 1, count, verified, eligible.size, limit, reason)
-                    if (reconnect) {
-                        progress(RosterSyncProgress.Connecting.copy(section = section,
-                            title = "Reconnecting to CWP", detail = "Signing in again for the smaller roster PDFs."))
-                        session = signIn(user, password)
-                        reconnect = false
-                    }
-                    val end = minOf(verified + limit, eligible.size)
-                    try {
-                        result += readBatch(eligible.subList(verified, end), true) { update ->
-                            progress(update.copy(section = section, detail = "PDF ${section.number} of ${section.count} · ${update.detail}"))
-                        }
-                        verified = end
-                        progress(RosterSyncProgress.Importing.copy(section = section.copy(verified = verified),
-                            title = "Verifying roster coverage", detail = "PDF ${section.number} of ${section.count} checked."))
-                    } catch (failure: CwpReportFailure) {
-                        if (limit <= 24) throw CwpError("${failure.reason} Try a shorter date range or download individual periods.")
-                        limit = 24
-                        reason = failure.reason
-                        reconnect = true
-                    }
+            val unresolved = try {
+                if (reconnect) {
+                    update(RosterSyncProgress.Connecting.copy(title = "Reconnecting to CWP"))
+                    session = signIn(user, password)
+                    reconnect = false
                 }
+                if (!combined) update(RosterSyncProgress.downloading(attempted + 1, eligible.size))
+                attempted++
+                val review = readBatch(batch, combined, update)
+                val absent = batch.filter { (first, last) ->
+                    val start = if (range == CwpRange.FROM && from != null) maxOf(first, from) else first
+                    review.coveredRosterDates.none { it in start..last }
+                }
+                recovered += batch.size - absent.size
+                if (absent.size < batch.size) result += review
+                if (absent.isNotEmpty()) reason = "CWP supplied ${batch.size - absent.size} of ${batch.size} roster periods."
+                if (overall) progress(RosterSyncProgress.Importing.copy(section = section.copy(verified = recovered),
+                    title = "Verifying roster coverage", detail = "$recovered of ${eligible.size} periods downloaded."))
+                absent
+            } catch (error: Exception) {
+                if (error !is CwpReportFailure && error !is CwpError && error !is java.io.IOException &&
+                    error !is IllegalArgumentException) throw error
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                reason = error.message ?: "CWP couldn’t provide the roster."
+                reconnect = true
+                batch
+            }
+            if (unresolved.isEmpty()) return
+            if (batch.size == 1 && !combined) {
+                missing += unresolved
+            } else {
+                val limit = when {
+                    unresolved.size < batch.size -> 1
+                    !overall && batch.size > 72 -> 72
+                    batch.size > 24 -> 24
+                    else -> 1
+                }
+                unresolved.chunked(limit).forEach { fetch(it, overall = true, combined = it.size > 1) }
             }
         }
+
+        if (individually) eligible.forEach { fetch(listOf(it), overall = true, combined = false) }
+        else fetch(eligible, overall = false, combined = eligible.size > 1)
+        if (result.isEmpty()) throw CwpError(reason)
         return ImportReview(result.flatMap { it.entries }.distinctBy { it.key }, result.flatMap { it.warnings },
             result.sumOf { it.duplicates }, result.flatMap { it.days }.distinctBy { it.number("date") }, roster = true,
             coveredRosterDates = result.flatMap { it.coveredRosterDates }.toSet(),
-            reportDates = result.flatMap { it.reportDates.entries }.associate { it.key to it.value })
+            reportDates = result.flatMap { it.reportDates.entries }.associate { it.key to it.value },
+            missingRosterPeriods = missing)
     }
 
     private fun signIn(user: String, password: String): Session {
@@ -511,7 +526,7 @@ internal class CwpService(private val context: Context, private val transport: T
                 }
                 if (row.aircraft.isNotBlank()) archive.put("aircraftType", aircraftName(row.aircraft))
                 val flags = row.designator.split(Regex("[^A-Z]+")).toSet()
-                val completed = (end ?: checkOut)?.let { it <= now } ?: (day < now.atZone(zone(row.base) ?: ZoneId.of("Australia/Melbourne")).toLocalDate())
+                val completed = (checkOut ?: end)?.let { it <= now } ?: (day < now.atZone(zone(row.base) ?: ZoneId.of("Australia/Melbourne")).toLocalDate())
                 if (simCodes.has(row.code) && completed) {
                     val localZone = zone(row.origin) ?: zone(row.destination) ?: zone(row.base)
                     val localDay = if (mode == CwpTimeMode.UTC && localZone != null)
@@ -521,13 +536,15 @@ internal class CwpService(private val context: Context, private val transport: T
                     val id = "roster-simulator/$key/$index"
                     if (id in known) duplicates++ else {
                         reportDates[id] = day
-                        val type = row.aircraft.takeIf(String::isNotBlank)?.let(::aircraftName) ?: fleetType(profile, localDay)
+                        val type = row.aircraft.takeIf(String::isNotBlank)?.let(::aircraftName)
+                            ?: if (row.code == "ETS") "" else fleetType(profile, localDay)
                         val title = simCodes.text(row.code)
                         val location = listOf(row.origin, row.destination).filter { zone(it) != null }.distinct().singleOrNull()
                         val credits = JSONArray()
-                        if (flags.any { it in listOf("T", "TR", "TRN", "TRAINEE") }) credits.put("dual").put(json("minutes" to 240))
+                        val trainee = flags.any { it in listOf("T", "TR", "TRN", "TRAINEE") }
+                        if (trainee) credits.put("dual").put(json("minutes" to 240))
                         val time = json("capacities" to credits)
-                        if (flags.any { it in listOf("I", "SI", "AI") }) time.put("instructorMinutes", 240)
+                        if (!trainee && flags.any { it in listOf("I", "SI", "AI") }) time.put("instructorMinutes", 240)
                         imported += Entry(true, json("id" to id, "start" to localDay.apple(), "dateOnly" to true, "loggedMinutes" to 240,
                             "aircraftType" to type, "activity" to title, "location" to location, "pilotTimes" to time, "rosterDutyCode" to row.code))
                     }
@@ -576,6 +593,8 @@ internal class CwpService(private val context: Context, private val transport: T
     }
 
     fun isSimulatorDuty(code: String) = simCodes.has(code)
+
+    internal fun rosterAirportZone(airport: String) = zone(airport)
 
     private fun zone(airport: String) = zones.text(airport).takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() }
 

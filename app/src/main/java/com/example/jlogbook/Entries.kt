@@ -27,6 +27,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -48,6 +50,9 @@ import java.util.Locale
 @Composable internal fun LogbookScreen(state: LogbookState, open: (Screen) -> Unit) {
     val p = PaletteNow.current
     var search by rememberSaveable { mutableStateOf("") }
+    var showsSearch by rememberSaveable { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     var upcoming by rememberSaveable { mutableStateOf(false) }
     var incomplete by rememberSaveable { mutableStateOf<String?>(null) }
     val years = remember { mutableStateMapOf<Int, Boolean>() }
@@ -87,15 +92,37 @@ import java.util.Locale
 
         Column(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(13.dp)).background(p.surface).padding(9.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Txt("Entries", 18, Modifier.weight(1f), bold = true)
                 Txt(all.size.toString(), 12, color = p.muted)
                 ButtonTile(if (upcoming) "Upcoming ✓" else "Upcoming", "calendar", Modifier, primary = false) {
                     upcoming = !upcoming; incomplete = null
                 }
+                if (all.isNotEmpty() || showsSearch) {
+                    val description = if (showsSearch) "Close entry search" else "Find an entry"
+                    Box(
+                        Modifier.size(44.dp).clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                if (showsSearch) {
+                                    focusManager.clearFocus()
+                                    search = ""
+                                    years.clear()
+                                    months.clear()
+                                }
+                                showsSearch = !showsSearch
+                            }.semantics { contentDescription = description },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(Modifier.size(32.dp).background(p.inset, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+                            Glyph(if (showsSearch) "close" else "search", p.tint, Modifier.size(17.dp))
+                        }
+                    }
+                }
             }
-            if (all.isNotEmpty()) {
-                Search(search, { search = it; years.clear(); months.clear() }, "Find an entry")
+            if (showsSearch) {
+                Search(search, { search = it; years.clear(); months.clear() }, "Find an entry",
+                    Modifier.focusRequester(searchFocus), onSearch = { focusManager.clearFocus() })
+                LaunchedEffect(searchFocus) { searchFocus.requestFocus() }
             }
             if (count > 0) {
                 ButtonTile(if (activeIncomplete == null) "Incomplete records · $count" else "Clear incomplete records filter · $count",
@@ -265,9 +292,9 @@ import java.util.Locale
             if (actual.instructor > 0) ValueRow("Instructor", hours(actual.instructor))
             if (actual.examiner > 0) ValueRow("Examiner", hours(actual.examiner))
         }
-        Panel {
+        if (!actual.simulator) Panel {
             PanelTitle("Instrument flying", "filter")
-            ValueRow(if (actual.simulator) "Instrument ground time" else "Instrument flight time", hours(actual.instrument))
+            ValueRow("Instrument flight time", hours(actual.instrument))
             actual.details.optJSONArray("approachProcedures")?.strings()?.takeIf { it.isNotEmpty() }?.let { ValueRow("Approaches", it.joinToString(", ")) }
         }
         if (actual.details.text("remarks").isNotEmpty()) Panel { PanelTitle("Remarks", "book"); Txt(actual.details.text("remarks")) }
@@ -350,7 +377,7 @@ import java.util.Locale
     }
     @Composable fun Content(modifier: Modifier) {
         Column(modifier.background(p.canvas)) {
-            ModalHeader(title, if (mapScope == null) "plane" else "route", "Done", close, mapAirports)
+            ModalHeader(if (mapScope == null) title else "Flights by route", if (mapScope == null) "plane" else "route", "Done", close)
             LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 14.dp), contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             item {
@@ -361,7 +388,7 @@ import java.util.Locale
                         ValueRow("Block time", hours(entries.sumOf { it.block }) + " h")
                     }
                 } else {
-                    MapRouteTotals(entries, mapScope)
+                    MapRouteTotals(title, mapAirports, entries, mapScope)
                 }
             }
             years.forEach { (year, flights) ->
@@ -380,12 +407,13 @@ import java.util.Locale
     }
 }
 
-@Composable private fun MapRouteTotals(entries: List<Entry>, scope: String) {
+@Composable private fun MapRouteTotals(title: String, airports: String?, entries: List<Entry>, scope: String) {
     val palette = PaletteNow.current
     val minutes = remember(entries) { entries.map(Entry::block) }
     val total = minutes.sum()
     Panel(Modifier.padding(bottom = 8.dp), spacing = 12) {
-        PanelTitle("Route totals", "chart")
+        PanelTitle(title, "route")
+        airports?.takeIf(String::isNotBlank)?.let { Txt(it, 14, color = palette.muted) }
         Txt(scope, 13, color = palette.muted)
         HorizontalDivider(color = palette.border)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -413,7 +441,9 @@ private val instrumentApproaches = listOf("ILS", "RNP", "RNP-AR", "GLS", "VOR", 
 private val australianMarks = Regex("VH-[A-Z0-9]{3}")
 private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale.US)
 
-@Composable internal fun EditorScreen(state: LogbookState, original: Entry?, simulator: Boolean, close: () -> Unit, draft: Boolean = false) {
+@Composable internal fun EditorScreen(state: LogbookState, original: Entry?, simulator: Boolean, close: () -> Unit, draft: Boolean = false,
+                                             convert: (() -> Unit)? = null, conversionSource: Entry? = null,
+                                             conversionSaved: () -> Unit = close) {
     val p = PaletteNow.current
     val actual = original?.raw
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -474,6 +504,7 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
         else -> clockDuration(defaultInstrumentMinutes)
     }
     val title = when {
+        conversionSource != null -> if (simulator) "Convert to simulator session" else "Convert to flight"
         draft -> "Review entry"
         simulator -> if (original == null) "New simulator session" else "Edit simulator session"
         original?.review == true -> "Complete entry"
@@ -514,7 +545,7 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
         }
         add("Instructor time (H:MM)")
         add("Examiner time (H:MM)")
-        add(if (simulator) "Instrument ground time (H:MM)" else "Instrument flight time (H:MM)")
+        if (!simulator) add("Instrument flight time (H:MM)")
         if (!simulator) {
             add("Remarks")
         }
@@ -591,7 +622,7 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
                         "nightMinutes" to validated(night), "nightEstimated" to estimated, "pic" to pic, "copilot" to other,
                         "crew" to JSONArray(crew.split(',').map(String::trim).filter(String::isNotEmpty)),
                         "instructorMinutes" to validated(instructor), "examinerMinutes" to validated(examiner),
-                        "instrumentMinutes" to validated(instrumentInput), "approachConducted" to approached,
+                        "instrumentMinutes" to if (simulator) original?.raw?.number("instrumentGroundMinutes")?.toInt() else validated(instrumentInput), "approachConducted" to approached,
                         "approaches" to JSONArray(approaches.split(',').map(String::trim).filter(String::isNotEmpty)),
                         "remarks" to notes, "route" to JSONArray(route.map { (a, b) -> JSONArray(listOf(a, b)) }))
                         .asNative(original)
@@ -599,12 +630,16 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
                         val review = state.importReview ?: error("Open the import review again.")
                         state.importReview = review.copy(entries = review.entries.map { if (it.key == entry.key) entry else it })
                         close()
+                    } else if (conversionSource != null) {
+                        state.convertEntry(conversionSource, entry, conversionSaved)
                     } else state.saveEntry(entry) { state.rememberAircraft(entry.type); close() }
                 } catch (error: Exception) {
                     state.showError(title, if (error is java.time.DateTimeException) IllegalArgumentException("Enter a date as YYYY-MM-DD and times as HH:MM.") else error)
                 }
             }
         }) {
+            if (convert != null) ButtonTile(if (simulator) "Convert to flight" else "Convert to simulator session",
+                if (simulator) "plane" else "sim", primary = false, onTap = convert)
             Panel {
                 PanelTitle(if (simulator) "Simulator time (UTC)" else "Flight time (UTC)", "clock")
                 val durationLabel = if (simulator) "Duration" else "Block time only"
@@ -726,9 +761,9 @@ private val flightDateDisplay = DateTimeFormatter.ofPattern("MMM d uuuu", Locale
                 DurationInput("Instructor time (H:MM)", instructor, { instructor = it })
                 DurationInput("Examiner time (H:MM)", examiner, { examiner = it })
             }
-            Panel {
+            if (!simulator) Panel {
                 PanelTitle("Instrument flying", "filter")
-                DurationInput(if (simulator) "Instrument ground time (H:MM)" else "Instrument flight time (H:MM)", instrumentInput, {
+                DurationInput("Instrument flight time (H:MM)", instrumentInput, {
                     usesInstrumentDefault = false
                     instrument = it
                 })

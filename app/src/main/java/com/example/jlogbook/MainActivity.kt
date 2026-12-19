@@ -75,6 +75,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @SuppressLint("InvalidFragmentVersionForActivityResult")
+    private val rosterApproval = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        model.finishJRosterApproval(result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK })
+    }
+
+    internal fun askJRosterApproval() {
+        val intent = model.beginJRosterApproval() ?: return
+        try {
+            rosterApproval.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            model.finishJRosterApproval(null, couldOpen = false)
+        }
+    }
+
+    internal fun openJRosterApp() {
+        val intent = packageManager.getLaunchIntentForPackage(JRosterConnection.packageName)
+        try {
+            if (intent == null) throw ActivityNotFoundException()
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            model.message = Message("Open JRoster", "Install or update JRoster on this device.")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         model = ViewModelProvider(this)[LogbookState::class.java]
@@ -206,6 +230,18 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
             })
     }
     DisposableEffect(activity) { onDispose { engine.close(); subscriptions.close(); activity.back = null } }
+    LaunchedEffect(visible, subscriptionRequired, state.jRosterRequest, state.canSyncRoster, state.automaticJRosterImport) {
+        while (visible && !subscriptionRequired && state.jRosterRequest != null && state.canSyncRoster && !state.jRosterEnded) {
+            state.checkJRoster()
+            delay(15_000)
+        }
+    }
+    LaunchedEffect(visible, subscriptionRequired, state.webEnabled, state.book.text("identifier")) {
+        while (visible && !subscriptionRequired && state.webEnabled) {
+            state.refreshIPadJRosterStatus()
+            delay(45_000)
+        }
+    }
     LaunchedEffect(visible, state.webEnabled, state.book.text("identifier")) {
         if (visible) {
             subscriptions.refresh()
@@ -220,6 +256,7 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
             when {
                 state.message != null -> { state.message = null; true }
                 state.flightAwareFollowUp != null -> { state.flightAwareFollowUp = null; true }
+                state.importedCorrectionIDs != null && state.busy == null -> { state.importedCorrectionIDs = null; true }
                 state.revision != null -> { state.clearRevision(); true }
                 state.busy != null -> { state.stopWork(); true }
                 current != null -> { back(); true }
@@ -245,12 +282,14 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
     LaunchedEffect(visible, subscriptionRequired, state.automaticSync, state.book) {
         if (visible && !subscriptionRequired && state.automaticSync && state.webEnabled) { delay(2500); state.syncAutomatically() }
     }
-    LaunchedEffect(visible, state.automaticCloud, state.book, state.night) {
-        if (visible && state.automaticCloud && state.cloudConnected) {
-            delay(3500)
-            while (state.busy != null) delay(2000)
-            state.cloudSave(quiet = true)
+    LaunchedEffect(visible, subscriptionRequired, state.webEnabled, state.book.text("identifier")) {
+        while (visible && !subscriptionRequired && state.webEnabled) {
+            state.refreshIPadCloudBackupSettings()
+            delay(45_000)
         }
+    }
+    LaunchedEffect(visible, state.automaticCloud, state.cloudConnected, state.book, state.night) {
+        if (visible && state.automaticCloud && state.cloudConnected) state.runAutomaticCloudBackup()
     }
 
     val showHome = !introducing && !firstImport && !subscriptionRequired && (current == null || stack.firstOrNull()?.name == "map-route")
@@ -295,7 +334,20 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
                     }
                     when (current.name) {
                         "subscription" -> SubscriptionScreen(state, subscriptions, ::open, close)
-                        "flight", "sim", "draft-flight", "draft-sim" -> EditorScreen(state, current.entry, current.name.endsWith("sim"), close, current.name.startsWith("draft"))
+                        "flight", "sim", "draft-flight", "draft-sim" -> {
+                            val saved = current.entry?.takeIf { current.name in listOf("flight", "sim") }
+                            EditorScreen(state, current.entry, current.name.endsWith("sim"), close, current.name.startsWith("draft"),
+                                convert = saved?.let { source -> { open(Screen("convert", source)) } })
+                        }
+                        "convert" -> current.entry?.let { source ->
+                            val draft = remember(source) { conversionDraft(source) }
+                            EditorScreen(state, draft, draft.simulator, close, conversionSource = source,
+                                conversionSaved = {
+                                    val saved = state.entries.firstOrNull { it.key == draft.key }
+                                    stack = saved?.let { listOf(Screen("record", it)) }.orEmpty()
+                                    tab = "Logbook"
+                                })
+                        }
                         "record" -> EntryDetail(state, requireNotNull(current.entry), ::open, close)
                         "duplicates" -> DuplicateFlightReview(state, close)
                         "matches" -> MatchingScreen(current.title, current.entries, ::open, close)
@@ -307,6 +359,7 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
                             open(Screen("pilot"))
                         } }
                         "device-sync", "linked" -> DeviceSyncScreen(state, ::open, close, ::showLinkedLogbook)
+                        "jroster" -> JRosterConnectionScreen(state, activity::askJRosterApproval, activity::openJRosterApp, close, ::open)
                         "web" -> WebScreen(state, activity, ::open, close)
                         "pair" -> PairScreen(state, close, ::showLinkedLogbook)
                         "web-recovery" -> WebRecoveryScreen(state, close)
@@ -315,6 +368,7 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
                             Txt("Your logbook is up to date.")
                         }
                         "backups" -> BackupScreen(state, activity, ::open, close)
+                        "opening-totals" -> OpeningTotalsScreen(state, close)
                         "cloud" -> CloudScreen(state, close)
                         "exports" -> ExportScreen(state, activity, engine, close)
                         "rego" -> RegistrationScreen(state, activity, close)
@@ -325,7 +379,13 @@ private val tabIcons = listOf("book", "table", "bars", "map", "profile", "settin
                 }
             }
         }
-        state.busy?.takeUnless { current?.name == "sync" && state.rosterSyncProgress != null }?.let { text ->
+        state.importedCorrectionIDs?.let { ids ->
+            ImportCorrectionsScreen(state, ids) { state.importedCorrectionIDs = null }
+        }
+        state.importRegistrationProgress?.let { progress ->
+            RosterSyncProgressScreen(progress, state.canStopWork, state::stopWork, {}, registrationOnly = true)
+        }
+        state.busy?.takeUnless { (current?.name == "sync" && state.rosterSyncProgress != null) || state.importRegistrationProgress != null }?.let { text ->
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.23f)).clickable(indication = null,
                 interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }) {}, contentAlignment = Alignment.Center) {
                 Panel(Modifier.widthIn(max = 300.dp).padding(horizontal = 26.dp)) {

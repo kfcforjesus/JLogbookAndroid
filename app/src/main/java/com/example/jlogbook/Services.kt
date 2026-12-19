@@ -9,10 +9,13 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
+import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -31,6 +34,11 @@ internal const val cwpOrigin = "https://roc.jetstar.com"
 internal const val cwpRevisionPage = "$cwpOrigin/CWP_WA/CWP_Revision.aspx"
 internal const val maxSnapshot = 16 * 1024 * 1024
 private const val cloudLimit = 128 * 1024 * 1024
+internal const val cloudBackupInterval = 86_400L
+
+internal class CloudBackupLimit(val retryAt: Instant) : IllegalStateException(
+    "Your next cloud backup is available ${retryAt.day().label()} at ${retryAt.clock()} UTC."
+)
 
 internal fun ByteArray.hex() = joinToString("") { "%02x".format(it.toInt() and 255) }
 internal fun randomBytes(size: Int) = ByteArray(size).also(SecureRandom()::nextBytes)
@@ -127,6 +135,37 @@ internal class WebApi(private val transport: Transport = Transport()) {
     }
 }
 
+// Uses the dedicated JRoster receiving key independently of the Web Access account.
+internal class JRosterRelayApi(private val transport: Transport = Transport()) {
+    fun start(key: String): JSONObject = call("jroster-start", key, request = JSONObject())
+
+    fun pull(key: String, revision: String?, statusOnly: Boolean): JSONObject {
+        val query = (revision?.let { "&revision=" + urlEncode(it) } ?: "") +
+            if (statusOnly) "&metadata=1" else ""
+        return call("jroster-pull", key, query = query)
+    }
+
+    fun disconnect(key: String) {
+        call("jroster-disconnect", key, request = JSONObject())
+    }
+
+    private fun call(action: String, key: String, query: String = "", request: JSONObject? = null): JSONObject {
+        require(key.matches(Regex("[0-9a-f]{64}"))) { "Connect JRoster again to check for flights." }
+        val body = request?.toString()?.toByteArray()
+        val reply = transport.call("${portal}api.php?action=$action$query", if (body == null) "GET" else "POST",
+            mapOf("Accept" to "application/json", "Content-Type" to "application/json", "X-JLog-Roster-Token" to key),
+            body, limit = 8_000_000)
+        if (reply.status == 200) return reply.document()
+        val code = runCatching { reply.document().text("error") }.getOrDefault("")
+        val message = when (code) {
+            "roster_link_expired" -> "The JRoster connection expired. Connect again to resume importing."
+            "roster_link_exists" -> "Disconnect the existing JRoster connection before pairing again."
+            else -> "JLogbook couldn’t reach the JRoster connection. Try again."
+        }
+        throw ServiceError(reply.status, code, message)
+    }
+}
+
 internal class DeviceSecrets(context: Context) {
     private val preferences = context.getSharedPreferences("private-credentials$subscriptionSandboxSuffix", Context.MODE_PRIVATE)
     private val keyAlias = "jlogbook.private.credentials.v1$subscriptionSandboxSuffix"
@@ -169,7 +208,10 @@ internal class DeviceSecrets(context: Context) {
 }
 
 internal class CloudKey private constructor(private val secret: ByteArray) {
-    val code get() = "JL1-" + secret.hex().uppercase().chunked(8).joinToString("-")
+    val code get() = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(secret)
+
+    // Keep locally stored keys readable by older builds.
+    val storedCode get() = "JL1" + secret.hex().uppercase()
     val bearer get() = derive("jlog backup account v1").hex()
 
     private fun derive(label: String): ByteArray {
@@ -185,13 +227,14 @@ internal class CloudKey private constructor(private val secret: ByteArray) {
         require(data.size <= cloudLimit - 28) { "The snapshot is too large." }
         val nonce = randomBytes(12)
         val cipher = cipher(Cipher.ENCRYPT_MODE, nonce)
-        return nonce + cipher.doFinal(data)
+        return nonce + cipher.doFinal(compressCloudBackup(data))
     }
 
     fun open(payload: ByteArray): JSONObject {
         require(payload.size in 28..cloudLimit) { "The snapshot is damaged or too large." }
         val cipher = cipher(Cipher.DECRYPT_MODE, payload.copyOfRange(0, 12))
-        return JSONObject(cipher.doFinal(payload, 12, payload.size - 12).toString(Charsets.UTF_8)).also {
+        val plaintext = openCloudBackupPayload(cipher.doFinal(payload, 12, payload.size - 12))
+        return JSONObject(plaintext.toString(Charsets.UTF_8)).also {
             require(it.optInt("version") == 1) { "This backup version is not supported." }
             validatedBackup(it.getJSONObject("logbook"))
         }
@@ -203,12 +246,74 @@ internal class CloudKey private constructor(private val secret: ByteArray) {
     }
 
     companion object {
+        private const val invalidCode = "Enter a valid JLogbook recovery code."
+
         fun fresh() = CloudKey(randomBytes(32))
+
         fun read(code: String): CloudKey {
-            val digits = code.uppercase().filterNot { it.isWhitespace() || it == '-' }
-            require(digits.matches(Regex("JL1[0-9A-F]{64}"))) { "Enter a valid JLogbook recovery code." }
+            val compact = code.filterNot(Char::isWhitespace)
+            if (compact.length == 43) {
+                val bytes = try {
+                    java.util.Base64.getUrlDecoder().decode(compact)
+                } catch (_: IllegalArgumentException) {
+                    throw IllegalArgumentException(invalidCode)
+                }
+                val key = CloudKey(bytes)
+                require(bytes.size == 32 && key.code == compact) { invalidCode }
+                return key
+            }
+
+            val digits = compact.uppercase().filterNot { it == '-' }
+            require(digits.matches(Regex("JL1[0-9A-F]{64}"))) { invalidCode }
             return CloudKey(digits.drop(3).chunked(2).map { it.toInt(16).toByte() }.toByteArray())
         }
+    }
+}
+
+// Raw DEFLATE after the same marker and big-endian plaintext length used on iOS.
+private val compressedBackupMarker = "JLOGZ1".toByteArray(Charsets.US_ASCII)
+private val compressedBackupHeaderSize = compressedBackupMarker.size + Int.SIZE_BYTES
+
+private fun compressCloudBackup(source: ByteArray): ByteArray {
+    val capacity = source.size - compressedBackupHeaderSize - 1
+    if (capacity < 1) return source
+    val output = ByteArray(capacity)
+    val compressor = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+    try {
+        compressor.setInput(source)
+        compressor.finish()
+        val count = compressor.deflate(output)
+        if (!compressor.finished()) return source
+        return ByteBuffer.allocate(compressedBackupHeaderSize + count)
+            .put(compressedBackupMarker).putInt(source.size).put(output, 0, count).array()
+    } finally {
+        compressor.end()
+    }
+}
+
+private fun openCloudBackupPayload(source: ByteArray): ByteArray {
+    if (source.size < compressedBackupMarker.size ||
+        !source.copyOf(compressedBackupMarker.size).contentEquals(compressedBackupMarker)) return source
+    val invalid = "JLogbook couldn’t verify this compressed backup."
+    require(source.size > compressedBackupHeaderSize) { invalid }
+    val size = ByteBuffer.wrap(source, compressedBackupMarker.size, Int.SIZE_BYTES).int
+    require(size in 1..cloudLimit - 28) { invalid }
+    val output = ByteArray(size + 1)
+    val inflater = Inflater(true)
+    try {
+        inflater.setInput(source, compressedBackupHeaderSize, source.size - compressedBackupHeaderSize)
+        var written = 0
+        while (!inflater.finished() && written < output.size) {
+            val count = inflater.inflate(output, written, output.size - written)
+            if (count == 0) break
+            written += count
+        }
+        require(inflater.finished() && written == size && inflater.remaining == 0) { invalid }
+        return output.copyOf(size)
+    } catch (error: java.util.zip.DataFormatException) {
+        throw IllegalArgumentException(invalid, error)
+    } finally {
+        inflater.end()
     }
 }
 
@@ -237,6 +342,13 @@ internal class CloudApi(private val transport: Transport = Transport()) {
         if (body != null) headers["Content-Type"] = "application/octet-stream"
         val reply = transport.call(url, if (body == null) "GET" else "POST", headers, body,
             limit = if (action == "download") cloudLimit else 32_768, timeout = 120_000)
+        if (action == "upload" && reply.status == 429) {
+            val retryAt = runCatching {
+                val failure = reply.document()
+                if (failure.text("error") == "backup_interval") Instant.parse(failure.text("retryAt")) else null
+            }.getOrNull()
+            if (retryAt != null) throw CloudBackupLimit(retryAt)
+        }
         if (reply.status != 200) throw ServiceError(reply.status, "", when (reply.status) {
             401, 403 -> "The backup service could not authorize this recovery code."
             404 -> "The backup account or version could not be found."

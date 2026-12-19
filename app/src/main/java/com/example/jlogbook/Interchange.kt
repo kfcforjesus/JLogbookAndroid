@@ -30,7 +30,10 @@ internal data class ImportReview(
     val rosterFlightCount: Int = 0,
     val rosterRegistrationsMatched: Int = 0,
     val reportDates: Map<String, LocalDate> = emptyMap(),
-    val fromRosterSync: Boolean = false
+    val fromRosterSync: Boolean = false,
+    val missingRosterPeriods: List<Pair<LocalDate, LocalDate>> = emptyList(),
+    val sourceFormat: String = "Logbook file",
+    val externalLinks: List<RosterLink> = emptyList()
 )
 
 internal class LocalInterchange(private val context: Context) {
@@ -98,7 +101,9 @@ internal class LocalInterchange(private val context: Context) {
 
     suspend fun import(bytes: ByteArray, existing: List<Entry>, dateOrder: String = "Automatic", clockZone: String = "Automatic"): ImportReview {
         val sheet = if (bytes.take(2) == listOf(0x50.toByte(), 0x4b.toByte())) readSpreadsheet(bytes) else null
-        val text = sheet?.csv ?: bytes.toString(Charsets.UTF_8).trimStart('\uFEFF')
+        val utf16 = bytes.size >= 2 && (bytes[0] == 0xff.toByte() && bytes[1] == 0xfe.toByte() ||
+            bytes[0] == 0xfe.toByte() && bytes[1] == 0xff.toByte())
+        val text = sheet?.csv ?: bytes.toString(if (utf16) Charsets.UTF_16 else Charsets.UTF_8).trimStart('\uFEFF')
         require(!text.trimStart().startsWith("BEGIN:VCALENDAR", true)) {
             "Choose LogTen Export Flights (Tab). Calendar files don’t include complete logbook details."
         }
@@ -112,9 +117,10 @@ internal class LocalInterchange(private val context: Context) {
         val accepted = mutableListOf<Entry>()
         val warnings = mutableListOf<String>()
         var duplicates = 0
+        val existingFlightIDs = existing.filterNot(Entry::simulator).map(Entry::id).toSet()
         for (row in parsed.objects()) {
             when {
-                row.optBoolean("duplicate") -> duplicates++
+                row.optBoolean("duplicate") && row.optJSONObject("entry")?.text("id") !in existingFlightIDs -> duplicates++
                 !row.isNull("error") -> warnings += "Row ${row.whole("line")} · ${row.text("error")}"
                 else -> runCatching { row.getJSONObject("entry").apply { if (text("source").isBlank()) put("source", "spreadsheet") }.asNative() }
                     .onSuccess(accepted::add)
@@ -124,7 +130,9 @@ internal class LocalInterchange(private val context: Context) {
         if (accepted.isEmpty() && sheet?.opening == null && duplicates == 0) {
             throw IllegalArgumentException(warnings.firstOrNull() ?: "No logbook entries were found.")
         }
-        return ImportReview(accepted, warnings, duplicates, opening = sheet?.opening)
+        return ImportReview(accepted, warnings, duplicates, opening = sheet?.opening,
+            sourceFormat = parsed.objects().firstNotNullOfOrNull { it.optJSONObject("entry")?.text("sourceFormat")?.takeIf(String::isNotBlank) }
+                ?: "Logbook file")
     }
 
     suspend fun export(entries: List<Entry>, logTen: Boolean): ByteArray {
@@ -185,12 +193,19 @@ internal fun JSONObject.asNative(original: Entry? = null): Entry {
     val duration = on?.let { durationMinutes(start, it) } ?: whole("minutes")
     require(duration in 1..1440) { "Enter a duration between 1 minute and 24 hours." }
     require((on ?: start) <= Instant.now()) { "The entry cannot be in the future." }
+    val imported = text("source").isNotBlank()
+    val converted = text("source") == "jlogbook"
+    val importedSimulator = sim && (imported || original?.id?.startsWith("simulator-import/") == true)
     val mode = text("conditions").ifBlank {
+        if ((importedSimulator || converted) && number("nightMinutes") == null) return@ifBlank ""
         val night = number("nightMinutes")
         when { night == null || night == 0.0 -> "day"; night >= duration -> "night"; else -> "both" }
     }
-    require(mode in listOf("day", "night", "both")) { "Choose Day, Night, or Day and night." }
-    val darkMinutes = if (sim) null else when (mode) {
+    require(mode in listOf("day", "night", "both") || (importedSimulator || converted) && mode.isEmpty()) {
+        "Choose Day, Night, or Day and night."
+    }
+    val missingLight = !sim && (converted && mode.isEmpty() || optJSONObject("logTen")?.optBoolean("unreportedNightTime") == true)
+    val darkMinutes = if (sim || missingLight) null else when (mode) {
         "night" -> duration
         "day" -> 0
         else -> number("nightMinutes")?.toInt()?.also {
@@ -226,9 +241,8 @@ internal fun JSONObject.asNative(original: Entry? = null): Entry {
             time.put(field, it)
         }
     }
-    val imported = text("source").isNotBlank()
     val logged = maxOf(flat.objects().sumOf { it.whole("minutes") }, time.whole("instructorMinutes"), time.whole("examinerMinutes"))
-    require(imported || logged > 0) { "Enter time by capacity, instructor time, or examiner time." }
+    require(imported || importedSimulator || logged > 0) { "Enter time by capacity, instructor time, or examiner time." }
     val item = original?.raw?.copy() ?: json("id" to text("id").ifBlank { uuid() }, "recordedAt" to Instant.now().apple())
     val type = aircraftName(text("aircraftType")).uppercase(Locale.ROOT)
     require(type.isNotBlank() || imported) { "Enter an aircraft type." }
@@ -241,9 +255,10 @@ internal fun JSONObject.asNative(original: Entry? = null): Entry {
         "Instrument time must be within the duration."
     }
     if (sim) {
-        require(text("activity").isNotBlank() || imported) { "Enter the simulator activity." }
+        require(text("activity").isNotBlank() || importedSimulator) { "Enter the simulator activity." }
         item.put("start", start.apple()).put("dateOnly", !timing).put("loggedMinutes", duration)
-            .put("activity", text("activity").trim()).put("conditions", mode).put("pilotTimes", time)
+            .put("activity", text("activity").trim()).put("pilotTimes", time)
+        set(item, "conditions", mode)
         set(item, "location", text("location").trim())
         set(item, "instrumentGroundMinutes", instrument)
         return Entry(true, item)
@@ -280,7 +295,10 @@ internal fun JSONObject.asNative(original: Entry? = null): Entry {
         item.put("loggedBlock", json("date" to date.apple(), "minutes" to duration))
     }
     detail.put("segments", JSONArray(normalized)).put("pilotTimes", time).put("conditions", mode)
-    if (original?.night != darkMinutes || original?.block != duration || has("nightEstimated")) {
+    if (missingLight) {
+        detail.remove("conditions")
+        detail.remove("blockLight")
+    } else if (original?.night != darkMinutes || original?.block != duration || has("nightEstimated")) {
         detail.put("blockLight", json("nightMinutes" to darkMinutes, "isEstimated" to optBoolean("nightEstimated")))
     }
     if (literal) detail.put("literalRegistration", true) else detail.remove("literalRegistration")
@@ -294,7 +312,7 @@ internal fun JSONObject.asNative(original: Entry? = null): Entry {
     detail.put("approachProcedures", optJSONArray("approaches") ?: JSONArray())
     if (!isNull("logTen")) detail.put("logTen", get("logTen"))
     if (original != null && original.id.contains("|") && !original.times.same(time)) detail.put("manuallyAssignedCWPCapacity", true)
-    if (imported && (type.isBlank() || rego.isBlank() || engine == null || item.text("origin").isBlank() ||
+    if (imported && (missingLight || type.isBlank() || rego.isBlank() || engine == null || item.text("origin").isBlank() ||
             item.text("destination").isBlank() || time.getJSONArray("capacities").length() == 0 && time.whole("instructorMinutes") == 0)) {
         item.put("reviewPending", true)
     } else item.remove("reviewPending")

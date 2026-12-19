@@ -206,7 +206,7 @@ const ReportData = (() => {
         };
       }),
       ...simulatorEntries.map(item => ({kind: 'simulator', aircraftType: FlightData.aircraftName(item.type), minutes: item.minutes,
-        instrumentMinutes: item.minutes, opening: true})),
+        instrumentMinutes: item.instrumentMinutes ?? item.minutes, opening: true})),
     ];
   }
 

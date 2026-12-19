@@ -209,7 +209,21 @@ private fun readOpening(rows: List<List<String>>): JSONObject? {
 }
 
 internal fun mergeOpeningBalances(existing: JSONObject?, incoming: JSONObject): JSONObject {
-    if (existing == null || existing.optJSONArray("aircraft").same(incoming.optJSONArray("aircraft")) &&
-        existing.optJSONArray("simulators").same(incoming.optJSONArray("simulators"))) return incoming
+    if (existing == null) return incoming
+    if (existing.optJSONArray("aircraft").same(incoming.optJSONArray("aircraft")) &&
+        existing.optJSONArray("simulators").same(incoming.optJSONArray("simulators"))) {
+        return if (existing.optLong("updatedAt") > incoming.optLong("updatedAt")) existing else incoming
+    }
     throw IllegalArgumentException("This logbook already contains a different opening balance.")
+}
+
+internal fun reconcileOpeningTotals(local: JSONObject?, remote: JSONObject?): JSONObject? {
+    if (local == null || remote == null) return remote ?: local
+    val localVersion = local.optLong("updatedAt")
+    val remoteVersion = remote.optLong("updatedAt")
+    return when {
+        localVersion > remoteVersion -> local
+        remoteVersion > localVersion -> remote
+        else -> mergeOpeningBalances(local, remote)
+    }
 }

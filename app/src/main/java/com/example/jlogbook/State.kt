@@ -2,6 +2,8 @@ package com.example.jlogbook
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -17,6 +19,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -25,6 +28,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 
@@ -34,6 +38,10 @@ internal data class Message(
     val cancelAction: (() -> Unit)? = null
 )
 
+internal data class IPadCloudBackupSettings(val connected: Boolean, val automatic: Boolean)
+
+internal data class IPadJRosterStatus(val logbookID: String, val syncedAt: Instant?)
+
 internal data class PairDraft(val token: String, val code: String, val expires: Instant, val identifier: String? = null)
 internal data class PendingSync(val local: JSONObject, val remote: JSONObject, val revision: Int, val conflicts: List<EntryConflict>)
 
@@ -42,6 +50,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     private val preferences = application.getSharedPreferences("logbook-preferences$subscriptionSandboxSuffix", Context.MODE_PRIVATE)
     private val secrets = DeviceSecrets(application)
     private val web = WebApi()
+    private val jRosterRelayApi = JRosterRelayApi()
     private val cloud = CloudApi()
     private val cwp = CwpService(application)
     private val regoLookup by lazy { RegistrationLookup(application) }
@@ -53,7 +62,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     private var matchingJob: Deferred<List<Entry>>? = null
     private var earlyReview: CompletableDeferred<Unit>? = null
     private val webSyncMutex = Mutex()
-    private var lastCloudBackup = preferences.getString("lastCloudBackup", null)
+    private val cloudBackupMutex = Mutex()
     private var cloudKey = loadSecret("cloud")?.text("key")?.let { runCatching { CloudKey.read(it) }.getOrNull() }
 
     var book by mutableStateOf(store.current)
@@ -86,6 +95,8 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     var webEnabled by mutableStateOf(credential != null)
         private set
     var pairedIPad by mutableStateOf(credential != null && preferences.getBoolean("pairedIPad", false))
+        private set
+    var iPadCloudBackupSettings by mutableStateOf<IPadCloudBackupSettings?>(null)
         private set
     var lastSync by mutableStateOf<Instant?>(null)
         private set
@@ -122,6 +133,253 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     val history get() = profile.objectValue("companyHistory")
     val canSyncRoster get() = hasProfile && history.optBoolean("confirmedComplete")
     val cloudRecoveryCode get() = cloudKey?.code
+
+    private val jRosterResolver = application.contentResolver
+    private val jRosterDaylight by lazy { FlightLight(application) }
+    private var jRosterLink = readJRosterPreference(JRosterConnection.linkKey)
+    private var jRosterRelay by mutableStateOf(loadSecret("jroster-relay"))
+    private var jRosterApproved by mutableStateOf(jRosterRelay == null)
+    var jRosterRequest by mutableStateOf(jRosterRelay?.text("request") ?: jRosterLink?.text("request"))
+        private set
+    val jRosterRelayed get() = jRosterRelay != null
+    val jRosterConnected get() = jRosterRequest != null && jRosterApproved && !jRosterEnded
+    private var iPadJRosterStatus by mutableStateOf<IPadJRosterStatus?>(null)
+    val managedJRosterOnIPad get() = iPadJRosterStatus?.takeIf {
+        webEnabled && !jRosterConnected && it.logbookID == book.text("identifier")
+    }
+    val jRosterAwaitingApproval get() = jRosterRelayed && !jRosterApproved && !jRosterEnded
+    private val jRosterPairingCode = Regex("[2-9A-HJ-NP-Z]{4}")
+    val jRosterPhoneCode get() = jRosterRelay?.text("code")
+        ?.takeIf { jRosterPairingCode.matches(it) && jRosterAwaitingApproval }
+    var jRosterEnded by mutableStateOf(false)
+        private set
+    var automaticJRosterImport by mutableStateOf(!preferences.getBoolean(JRosterConnection.pausedKey, false))
+        private set
+    var lastJRosterSync by mutableStateOf<Instant?>(null)
+        private set
+    var checkingJRoster by mutableStateOf(false)
+        private set
+    var jRosterFeedback by mutableStateOf<String?>(null)
+        private set
+
+    private fun readJRosterPreference(key: String): JSONObject? =
+        preferences.getString(key, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    fun beginJRosterApproval(): Intent? {
+        if (!canSyncRoster || busy != null) return null
+        val request = java.util.UUID.randomUUID().toString()
+        preferences.edit().putString(JRosterConnection.pendingKey,
+            json("request" to request, "book" to book.text("identifier")).toString()).apply()
+        jRosterFeedback = null
+        return JRosterConnection.approvalIntent(request)
+    }
+
+    fun beginJRosterPhoneLink() = work("Connecting JRoster…") {
+        check(canSyncRoster) { "Complete career progression before connecting JRoster." }
+        val identifier = book.text("identifier")
+        check(UUIDCheck(identifier)) { "Open a valid logbook before connecting JRoster." }
+        val previous = jRosterRelay?.text("token")
+        if (previous != null) io { jRosterRelayApi.disconnect(previous) }
+        val key = token()
+        val invite = io { jRosterRelayApi.start(key) }
+        val request = invite.text("id")
+        val code = invite.text("code")
+        try {
+            check(book.text("identifier") == identifier && UUIDCheck(request) && jRosterPairingCode.matches(code)) {
+                "JRoster couldn’t provide a valid linking code."
+            }
+            val relay = json("book" to identifier, "request" to request, "code" to code, "token" to key)
+            secrets.write("jroster-relay", relay)
+            jRosterLink?.text("request")?.let { JRosterConnection.release(jRosterResolver, it) }
+            preferences.edit().remove(JRosterConnection.linkKey).remove(JRosterConnection.pendingKey)
+                .remove(JRosterConnection.revisionKey).remove(JRosterConnection.pausedKey).apply()
+            jRosterLink = null
+            jRosterRelay = relay
+            jRosterApproved = false
+            jRosterRequest = request
+            jRosterEnded = false
+            lastJRosterSync = null
+            automaticJRosterImport = true
+            jRosterFeedback = null
+        } catch (error: Exception) {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                runCatching { jRosterRelayApi.disconnect(key) }
+            }
+            throw error
+        }
+    }
+
+    fun finishJRosterApproval(uri: Uri?, couldOpen: Boolean = true) {
+        val pending = readJRosterPreference(JRosterConnection.pendingKey)
+        preferences.edit().remove(JRosterConnection.pendingKey).apply()
+        if (!couldOpen) {
+            jRosterFeedback = "Install or update JRoster on this device to connect."
+            return
+        }
+        if (pending == null || uri == null || !canSyncRoster || pending.text("book") != book.text("identifier")) return
+        val request = pending.text("request")
+        if (uri != JRosterConnection.snapshotUri(request)) {
+            jRosterFeedback = "JRoster returned an invalid approval. Try connecting again."
+            return
+        }
+        try {
+            jRosterResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            jRosterFeedback = "JLogbook couldn’t keep access to JRoster. Try connecting again."
+            return
+        }
+        forgetJRosterConnection(revokeRelay = true)
+        jRosterLink = pending
+        preferences.edit().putString(JRosterConnection.linkKey, pending.toString())
+            .remove(JRosterConnection.revisionKey).remove(JRosterConnection.pausedKey).apply()
+        jRosterRequest = request
+        jRosterEnded = false
+        lastJRosterSync = null
+        automaticJRosterImport = true
+        jRosterFeedback = null
+    }
+
+    fun updateAutomaticJRosterImport(value: Boolean) {
+        automaticJRosterImport = value
+        preferences.edit().putBoolean(JRosterConnection.pausedKey, !value).apply()
+        jRosterFeedback = null
+    }
+
+    fun disconnectJRoster() {
+        val relay = jRosterRelay
+        if (relay == null) {
+            forgetJRosterConnection()
+        } else {
+            work("Disconnecting JRoster…") {
+                io { jRosterRelayApi.disconnect(relay.text("token")) }
+                if (jRosterRelay === relay) forgetJRosterConnection()
+            }
+        }
+    }
+
+    private fun forgetJRosterConnection(revokeRelay: Boolean = false) {
+        jRosterLink?.text("request")?.let { JRosterConnection.release(jRosterResolver, it) }
+        val relayKey = jRosterRelay?.text("token")
+        if (revokeRelay && relayKey != null) viewModelScope.launch(Dispatchers.IO) {
+            runCatching { jRosterRelayApi.disconnect(relayKey) }
+        }
+        secrets.write("jroster-relay", null)
+        preferences.edit().remove(JRosterConnection.linkKey).remove(JRosterConnection.pendingKey)
+            .remove(JRosterConnection.revisionKey).remove(JRosterConnection.pausedKey).apply()
+        jRosterLink = null
+        jRosterRelay = null
+        jRosterApproved = true
+        jRosterRequest = null
+        jRosterEnded = false
+        lastJRosterSync = null
+        automaticJRosterImport = true
+        jRosterFeedback = null
+    }
+
+    fun checkJRosterNow() {
+        viewModelScope.launch { checkJRoster(automatic = false) }
+    }
+
+    suspend fun checkJRoster(automatic: Boolean = true) {
+        val request = jRosterRequest ?: return
+        val relay = jRosterRelay
+        if (checkingJRoster || jRosterEnded || !canSyncRoster || busy != null || webSyncMutex.isLocked ||
+            importReview != null) return
+        if ((relay ?: jRosterLink)?.text("book") != book.text("identifier")) {
+            forgetJRosterConnection(revokeRelay = true)
+            return
+        }
+        checkingJRoster = true
+        if (!automatic) jRosterFeedback = null
+        try {
+            val previousRevision = preferences.getString(JRosterConnection.revisionKey, null)
+            val snapshot = if (relay == null) {
+                try {
+                    io { JRosterConnection.read(jRosterResolver, request) }
+                } catch (_: SecurityException) {
+                    endJRosterConnection(request)
+                    return
+                } catch (_: java.io.FileNotFoundException) {
+                    endJRosterConnection(request)
+                    return
+                }
+            } else {
+                val remote = try {
+                    io { jRosterRelayApi.pull(relay.text("token"), previousRevision, automatic && !automaticJRosterImport) }
+                } catch (error: ServiceError) {
+                    if (error.code != "roster_link_expired") throw error
+                    endJRosterConnection(request)
+                    return
+                }
+                if (jRosterRequest != request || jRosterRelay !== relay) return
+                jRosterApproved = remote.optBoolean("approved")
+                lastJRosterSync = remote.number("syncedAt")?.instant()
+                if (!jRosterApproved) return
+                val incoming = remote.optJSONObject("snapshot")
+                if (incoming == null) {
+                    if (!automatic) jRosterFeedback = if (lastJRosterSync == null) "Sync in JRoster to share completed flights."
+                        else "Logbook is up to date."
+                    return
+                }
+                JRosterConnection.relaySnapshot(incoming, request)
+            }
+            if (jRosterRequest != request) return
+            val syncedAt = snapshot.number("syncedAt")?.toLong()?.let(Instant::ofEpochSecond)
+            if (syncedAt != lastJRosterSync) jRosterFeedback = null
+            lastJRosterSync = syncedAt
+            if (syncedAt == null || automatic && !automaticJRosterImport) return
+            val revision = snapshot.text("revision")
+            check(revision.isNotBlank()) { "JRoster returned an invalid roster version." }
+            if (previousRevision == revision) {
+                if (!automatic) jRosterFeedback = "Logbook is up to date."
+                return
+            }
+
+            val currentBook = book
+            val currentEntries = entries
+            val currentProfile = profile
+            val next = withContext(Dispatchers.Default) {
+                val drafts = JRosterConnection.drafts(snapshot, currentProfile, cwp, jRosterDaylight, Instant.now())
+                val (currentDrafts, captureDates) = JRosterConnection.filterByFreshness(currentBook, drafts, syncedAt)
+                if (currentDrafts.isEmpty()) currentBook else {
+                    val review = reconcileRosterImports(ImportReview(currentDrafts, roster = true), currentEntries, regoLookup::airport)
+                    mergeImportedFlights(currentBook, review.entries, review.links, currentEntries.associateBy(Entry::id))
+                        .put("jRosterCaptureDates", captureDates)
+                }
+            }
+            if (jRosterRequest != request || (automatic && !automaticJRosterImport)) return
+            if (book !== currentBook || busy != null || importReview != null || webSyncMutex.isLocked) {
+                if (!automatic) jRosterFeedback = "The logbook is updating. Check again when it finishes."
+                return
+            }
+            val added = next.list("flights").size - currentBook.list("flights").size
+            val updated = next.list("flightCorrections").size - currentBook.list("flightCorrections").size
+            if (next !== currentBook) commit(next)
+            preferences.edit().putString(JRosterConnection.revisionKey, revision).apply()
+            val result = when {
+                updated > 0 -> "$added new flights · $updated flights updated"
+                added == 1 -> "1 flight added from JRoster."
+                added > 1 -> "$added flights added from JRoster."
+                else -> "Logbook is up to date."
+            }
+            if (!automatic || added > 0 || updated > 0) jRosterFeedback = result
+            if (automatic && (added > 0 || updated > 0)) toast = result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (jRosterRequest == request) jRosterFeedback = "JLogbook couldn’t import the shared roster. Try checking again."
+        } finally {
+            checkingJRoster = false
+        }
+    }
+
+    private fun endJRosterConnection(request: String) {
+        if (jRosterRequest != request) return
+        if (jRosterRelay == null) JRosterConnection.release(jRosterResolver, request)
+        jRosterEnded = true
+        lastJRosterSync = null
+        jRosterFeedback = null
+    }
 
     private fun loadSecret(name: String) = runCatching { secrets.read(name) }.getOrNull()
 
@@ -226,15 +484,50 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
 
     private fun commit(next: JSONObject, restore: Boolean = false) {
         store.commit(next, restore)
+        if (jRosterRequest != null && jRosterLink?.text("book") != next.text("identifier")) disconnectJRoster()
         book = next
         entries = effectiveEntries(next)
         crewRoles = next.objectValue("crewRoleOverrides")
+    }
+
+    fun saveOpeningTotals(draft: JSONObject, expected: JSONObject?, onDone: () -> Unit) = save("Opening totals") {
+        val current = book.optJSONObject("openingBalance")
+        require(current.same(expected)) { "The opening totals changed while you were editing. Open the latest totals and try again." }
+        require(store.loadError == null) { "JLogbook couldn’t read your logbook." }
+        val minutes = draft.list("aircraft").sumOf { openingFlightMinutes(it).toLong() } +
+            draft.list("simulators").sumOf { it.whole("minutes").toLong() }
+        require(draft.list("aircraft").size <= 1000 && draft.list("simulators").size <= 1000 && minutes in 1L..Int.MAX_VALUE.toLong()) {
+            "Check the previous flying totals before saving."
+        }
+        val previous = current?.copy()?.apply { remove("updatedAt") }
+        if (!previous.same(draft)) {
+            val version = maxOf(Instant.now().toEpochMilli(), (current?.optLong("updatedAt") ?: 0L) + 1)
+            val next = book.copy()
+            if (next.text("identifier").isBlank()) next.put("identifier", uuid())
+            commit(next.put("openingBalance", draft.copy().put("updatedAt", version)))
+        }
+        toast = "Opening totals saved"
+        onDone()
     }
 
     fun saveEntry(entry: Entry, onDone: () -> Unit) = save("Save entry") {
         require(entry.simulator || entry.id !in book.excludedFlightIDs()) { "This flight was deleted on another device." }
         commit(editBook(book, listOf(entry), updateExisting = true, userEdited = true))
         toast = if (entry.simulator) "Simulator session saved" else "Flight saved"
+        onDone()
+    }
+
+    fun convertEntry(source: Entry, replacement: Entry, onDone: () -> Unit) = save("Convert entry") {
+        require(source.simulator != replacement.simulator && replacement.id == conversionID(source) &&
+            entries.any { it.key == source.key && it.raw.same(source.raw) } &&
+            replacement.id !in book.deletedFlightIDs() &&
+            entries.none { it.key == replacement.key }) { "This entry changed. Reopen it to continue." }
+        val next = if (source.simulator) book.copy() else recordFlightRosterAction(book, source, FlightRosterAction.CONVERTED)
+        val sourceID = if (source.simulator) source.raw.text("cwpSourceSessionID").takeIf(String::isNotBlank)
+            else source.rosterSourceID()
+        next.put("deletedFlightIDs", JSONArray((next.deletedFlightIDs() + listOfNotNull(source.id, sourceID)).sorted()))
+        commit(editBook(next, listOf(replacement), updateExisting = false, userEdited = true))
+        toast = if (replacement.simulator) "Converted to simulator session" else "Converted to flight"
         onDone()
     }
 
@@ -284,7 +577,14 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
             recordKeys.forEach { result.put(it, merged.book.getJSONArray(it)) }
             merged.book.optJSONArray("deletedFlightIDs")?.let { result.put("deletedFlightIDs", it) }
             if (result.isNull("profile")) restored.optJSONObject("profile")?.let { result.put("profile", it) }
-            restored.optJSONObject("openingBalance")?.let { result.put("openingBalance", mergeOpeningBalances(result.optJSONObject("openingBalance"), it)) }
+            restored.optJSONObject("openingBalance")?.let {
+                val saved = result.optJSONObject("openingBalance")
+                val sameBook = local.text("identifier").isNotBlank() && local.text("identifier").equals(restored.text("identifier"), true)
+                val mergedOpening = if (sameBook && (saved?.has("updatedAt") == true || it.has("updatedAt"))) {
+                    reconcileOpeningTotals(saved, it)
+                } else mergeOpeningBalances(saved, it)
+                result.put("openingBalance", mergedOpening)
+            }
             listOf("registrationMatches", "mainPortRegistrationMatches", "crewRoleOverrides").forEach { key ->
                 restored.optJSONObject(key)?.let { imported ->
                     val retained = result.objectValue(key)
@@ -372,6 +672,40 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         return pairedIPad
     }
 
+    suspend fun refreshIPadCloudBackupSettings() {
+        val key = runCatching { boundToken() }.getOrNull() ?: return
+        try {
+            val reply = io { web.call("device-backup-settings", key) }
+            if (credential?.text("token") != key) return
+            iPadCloudBackupSettings = reply.optJSONObject("settings")?.let { settings ->
+                IPadCloudBackupSettings(settings.getBoolean("connected"), settings.getBoolean("automatic"))
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: ServiceError) {
+            if (error.status in listOf(401, 404) && credential?.text("token") == key) iPadCloudBackupSettings = null
+        } catch (_: Exception) {
+            // Keep the last confirmed settings during a temporary network failure.
+        }
+    }
+
+    suspend fun refreshIPadJRosterStatus() {
+        val key = runCatching { boundToken() }.getOrNull() ?: return
+        val logbook = book.text("identifier")
+        try {
+            val connection = io { web.call("device-jroster-status", key) }.optJSONObject("connection")
+            if (credential?.text("token") == key && book.text("identifier") == logbook) {
+                iPadJRosterStatus = connection?.let { IPadJRosterStatus(logbook, it.number("syncedAt")?.instant()) }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: ServiceError) {
+            if (error.status in listOf(401, 404) && credential?.text("token") == key) iPadJRosterStatus = null
+        } catch (_: Exception) {
+            // Keep the last confirmed status during a temporary network failure.
+        }
+    }
+
     fun disconnectWeb(onDone: () -> Unit) = save("Disconnect Web access") {
         clearWebConnection()
         onDone()
@@ -396,6 +730,8 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         credential = null
         webEnabled = false
         rememberPairedIPad(false)
+        iPadJRosterStatus = null
+        iPadCloudBackupSettings = null
         signInCode = null
         lastSync = null
         pendingSync = null
@@ -676,41 +1012,89 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         val key = when {
             code != null -> CloudKey.read(code)
             pending != null -> CloudKey.read(pending)
-            else -> CloudKey.fresh().also { secrets.write("cloud-enrollment", json("key" to it.code)) }
+            else -> CloudKey.fresh().also { secrets.write("cloud-enrollment", json("key" to it.storedCode)) }
         }
-        io { if (code == null) cloud.enroll(key) else cloud.versions(key) }
-        secrets.write("cloud", json("key" to key.code))
+        val versions = io {
+            if (code == null) cloud.enroll(key)
+            cloud.versions(key)
+        }
+        secrets.write("cloud", json("key" to key.storedCode))
         secrets.write("cloud-enrollment", null)
         cloudKey = key
         cloudConnected = true
-        lastCloudBackup = null
+        recordCloudBackupTime(key, versions.firstOrNull()?.let { Instant.parse(it.text("createdAt")) })
         onDone()
     }
 
     fun cloudVersions(onResult: (List<JSONObject>) -> Unit) = work("Loading Cloud Backups…") {
         val key = cloudKey ?: error("Connect Cloud Backup first.")
-        onResult(io { cloud.versions(key) })
+        val versions = io { cloud.versions(key) }
+        recordCloudBackupTime(key, versions.firstOrNull()?.let { Instant.parse(it.text("createdAt")) })
+        onResult(versions)
     }
 
-    fun cloudSave(quiet: Boolean = false) = work("Encrypting logbook backup…") {
+    fun cloudSave() = work("Encrypting logbook backup…") {
+        saveCloudSnapshot(automatic = false)
+        toast = "Cloud backup saved"
+    }
+
+    suspend fun runAutomaticCloudBackup() {
+        delay(3500)
+        while (automaticCloud && cloudConnected && store.loadError == null) {
+            while (busy != null) delay(1000)
+            try {
+                saveCloudSnapshot(automatic = true)
+                return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (limit: CloudBackupLimit) {
+                delay(Duration.between(Instant.now(), limit.retryAt).toMillis().coerceAtLeast(1000))
+            } catch (_: Exception) {
+                delay(300_000)
+            }
+        }
+    }
+
+    private suspend fun saveCloudSnapshot(automatic: Boolean) = cloudBackupMutex.withLock {
         val key = cloudKey ?: error("Connect Cloud Backup first.")
+        val receipt = cloudBackupReceipt(key)
+        val last = preferences.getString("$receipt.date", null)?.let(Instant::parse)
+        val next = last?.plusSeconds(cloudBackupInterval)
+        if (next != null && next.isAfter(Instant.now())) throw CloudBackupLimit(next)
         val current = book
         val settings = backupPreferences()
-        val archived = io { readArchiveBytes() }
-        val stamp = io {
+        val previous = if (automatic) preferences.getString(receipt, null) else null
+        io {
+            val archived = readArchiveBytes()
             val data = java.security.MessageDigest.getInstance("SHA-256")
             data.update(current.canonical().toByteArray())
             data.update(settings.canonical().toByteArray())
             if (archived != null) data.update(archived)
-            data.digest().hex()
+            val stamp = data.digest().hex()
+            if (previous == stamp) return@io
+            cloud.versions(key).firstOrNull()?.let { version ->
+                val latest = Instant.parse(version.text("createdAt"))
+                recordCloudBackupTime(key, latest)
+                val eligibleAt = latest.plusSeconds(cloudBackupInterval)
+                if (eligibleAt.isAfter(Instant.now())) throw CloudBackupLimit(eligibleAt)
+            }
+            val document = json("version" to 1, "logbook" to backup(current), "preferences" to settings)
+            if (archived != null) document.put("registrationArchive", android.util.Base64.encodeToString(archived, android.util.Base64.NO_WRAP))
+            try {
+                val version = cloud.upload(key, document)
+                val createdAt = Instant.parse(version.text("createdAt"))
+                preferences.edit().putString(receipt, stamp).putString("$receipt.date", createdAt.toString()).apply()
+            } catch (limit: CloudBackupLimit) {
+                recordCloudBackupTime(key, limit.retryAt.minusSeconds(cloudBackupInterval))
+                throw limit
+            }
         }
-        if (quiet && lastCloudBackup == stamp) return@work
-        val document = json("version" to 1, "logbook" to backup(current), "preferences" to settings)
-        if (archived != null) document.put("registrationArchive", android.util.Base64.encodeToString(archived, android.util.Base64.NO_WRAP))
-        io { cloud.upload(key, document) }
-        lastCloudBackup = stamp
-        preferences.edit().putString("lastCloudBackup", stamp).apply()
-        if (!quiet) toast = "Cloud backup saved"
+    }
+
+    private fun cloudBackupReceipt(key: CloudKey) = "cloudBackupReceipt.${digest(key.bearer.toByteArray()).hex()}"
+
+    private fun recordCloudBackupTime(key: CloudKey, time: Instant?) {
+        preferences.edit().putString("${cloudBackupReceipt(key)}.date", time?.toString()).apply()
     }
 
     private fun backupPreferences(): JSONObject {
@@ -728,7 +1112,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
                 "minutes" to item.number("targetMinutes")?.toInt()))
         }
         return json("groups" to encode(JSONArray(filters)), "targets" to encode(targets), "aircraftTypes" to encode(JSONArray(customAircraft)),
-            "nightMode" to night, "usesCirium" to (providerAccess(Provider.CIRIUM) != null),
+            "nightMode" to night, "usesCirium" to providerEnabledForSync(Provider.CIRIUM),
             "rosterStart" to runCatching { java.time.YearMonth.parse(lastRosterMonth()).atDay(1).apple() }.getOrNull())
     }
 
@@ -766,7 +1150,6 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     fun cloudDisconnect() = save("Disconnect Cloud Backup") {
         secrets.write("cloud", null)
         cloudKey = null
-        lastCloudBackup = null
         cloudConnected = false
         setAutoCloud(false)
     }
@@ -860,14 +1243,20 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         readRosterPdf(timeMode) { bytes }
     }
 
+    suspend fun prepareExternalImport(review: ImportReview): ImportReview {
+        val existing = entries
+        return withContext(Dispatchers.Default) { reconcileExternalImports(review, existing, regoLookup::airport) }
+    }
+
     fun saveImport(review: ImportReview, selected: Set<String>, onDone: () -> Unit) = save("Import logbook") {
         val imported = review.entries.filter { it.key in selected }
         val (withRegistrations, registrationCount) = applyRegistrationMatches(book, review.registrationMatches)
         val existing = effectiveEntries(withRegistrations).associateBy(Entry::id)
-        val corrections = review.links.mapNotNull { link ->
-            existing[link.savedID]?.let { applyRosterLink(it, link.source, regoLookup::airport) }
+        val merged = mergeImportedFlights(withRegistrations, imported, review.links, existing)
+        val externalUpdates = review.externalLinks.mapNotNull { link ->
+            existing[link.savedID]?.let { flight -> flight.fillingImportedBlanks(link.source).takeUnless { it.raw.same(flight.raw) } }
         }
-        val next = editBook(editBook(withRegistrations, imported, updateExisting = false), corrections, updateExisting = true)
+        val next = editBook(merged, externalUpdates, updateExisting = true, userEdited = true)
         if (review.days.isNotEmpty()) {
             val merged = mergeRosterDays(book.objectValue("roster").list("days"), review.days)
             next.put("roster", json("days" to JSONArray(merged)))
@@ -875,15 +1264,91 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         review.opening?.let { next.put("openingBalance", mergeOpeningBalances(book.optJSONObject("openingBalance"), it)) }
         commit(next)
         if (review.fromRosterSync) flightAwareFollowUp = regoLookup.followUp(entries)
+        if (!review.roster) importedCorrectionIDs = (imported.filterNot(Entry::simulator) + externalUpdates)
+            .map(Entry::id).toSet().takeIf { it.isNotEmpty() }
         importReview = null
         importSelection = null
-        toast = if (registrationCount == 0) {
-            "${imported.size} entr${if (imported.size == 1) "y" else "ies"} saved"
-        } else {
-            "${imported.size} new entries saved · $registrationCount registrations filled"
+        toast = when {
+            externalUpdates.isNotEmpty() -> "${imported.size} new entries saved · ${externalUpdates.size} flights updated"
+            registrationCount > 0 -> "${imported.size} new entries saved · $registrationCount registrations filled"
+            else -> "${imported.size} entr${if (imported.size == 1) "y" else "ies"} saved"
         }
         onDone()
     }
+
+    private fun mergeImportedFlights(base: JSONObject, imported: List<Entry>, links: List<RosterLink>,
+                                     existing: Map<String, Entry>): JSONObject {
+        val corrections = links.mapNotNull { link ->
+            existing[link.savedID]?.let { applyRosterLink(it, link.source, regoLookup::airport) }
+        }
+        return editBook(editBook(base, imported, updateExisting = false), corrections, updateExisting = true)
+    }
+
+    var importedCorrectionIDs by mutableStateOf<Set<String>?>(null)
+    var importRegistrationProgress by mutableStateOf<RosterSyncProgress?>(null)
+        private set
+
+    fun reviewSavedImports() {
+        importedCorrectionIDs = entries.filter { !it.simulator && it.details.has("logTen") }.map(Entry::id).toSet()
+    }
+
+    suspend fun importedCorrections(ids: Set<String>): List<ImportCorrection> {
+        val candidates = entries.filter { it.id in ids }
+        val name = profile.text("fullName")
+        return withContext(Dispatchers.Default) {
+            val estimator = FlightLight(getApplication())
+            candidates.mapNotNull { entry ->
+                currentCoroutineContext().ensureActive()
+                importCorrection(entry, name, estimator)
+            }
+        }
+    }
+
+    fun applyImportCorrections(proposals: List<ImportCorrection>, aircraft: Boolean, light: Boolean,
+                               credit: Boolean, utc: Boolean, registrationIDs: Set<String>) =
+        work("Applying corrections…", cancellable = registrationIDs.isNotEmpty()) {
+            val current = entries.associateBy(Entry::id)
+            val updates = proposals.mapNotNull { proposal ->
+                proposal.takeIf { current[it.entry.id]?.raw?.same(it.entry.raw) == true }
+                    ?.apply(aircraft, light, credit, utc)
+            }
+            if (updates.isNotEmpty()) commit(editBook(book, updates, updateExisting = true, userEdited = true))
+            var matched = 0
+            if (registrationIDs.isNotEmpty()) {
+                val logbook = entries
+                val targets = logbook.filter { it.id in registrationIDs && it.registration.isBlank() && !it.simulator }
+                    .map { entry ->
+                        if (!utc || entry.off != null) entry else reportedUtcTimes(entry)?.let { (off, on) ->
+                            entry.copy(raw = entry.raw.copy().put("offBlock", off.apple()).put("onBlock", on.apple()))
+                        } ?: entry
+                    }.filter { it.off != null && it.on != null }
+                val targetsById = targets.associateBy(Entry::id)
+                if (targets.isNotEmpty()) {
+                    importRegistrationProgress = RosterSyncProgress(3, "Matching aircraft",
+                        "Preparing registration lookup.", fromPortal = false, flights = targets.size)
+                    try {
+                        val results = io {
+                            regoLookup.openArchive(logbook.map { targetsById[it.id] ?: it }, registrationArchive(), targets) { step ->
+                                viewModelScope.launch {
+                                    if (importRegistrationProgress != null) importRegistrationProgress =
+                                        RosterSyncProgress.matching(targets.size, step.matches.size, step).copy(fromPortal = false, canReview = false)
+                                }
+                            }
+                        }
+                        val originals = logbook.associateBy(Entry::id)
+                        val verified = results.mapNotNull { result ->
+                            originals[result.id]?.let { setRegistration(it, result.registration) }
+                        }
+                        matched = applyRegistrationSync(verified, offerFlightAware = false)
+                    } finally {
+                        importRegistrationProgress = null
+                    }
+                }
+            }
+            if (registrationIDs.isNotEmpty()) flightAwareFollowUp = regoLookup.followUp(entries.filter { it.id in registrationIDs })
+            importedCorrectionIDs = null
+            toast = "${updates.size} flights updated" + if (registrationIDs.isNotEmpty()) " · $matched registrations found" else ""
+        }
 
     fun providerAccess(provider: Provider): ProviderAccess? =
         loadSecret("provider-" + provider.name)?.let { ProviderAccess(it.text("key"), it.text("id")) }
@@ -893,6 +1358,14 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
             "Enter valid provider credentials."
         }
         secrets.write("provider-" + provider.name, access?.let { json("key" to it.key, "id" to it.appId) })
+        if (access == null) setProviderEnabledForSync(provider, false)
+    }
+
+    fun providerEnabledForSync(provider: Provider): Boolean =
+        preferences.getBoolean("registration-provider-sync-" + provider.name, false)
+
+    fun setProviderEnabledForSync(provider: Provider, enabled: Boolean) {
+        preferences.edit().putBoolean("registration-provider-sync-" + provider.name, enabled).apply()
     }
 
     private fun readArchiveBytes(): ByteArray? = try {
@@ -933,8 +1406,10 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         val existing = entries
         val existingByID = existing.filterNot(Entry::simulator).associateBy(Entry::id)
         val excluded = book.excludedFlightIDs()
-        val previous = existing + effectiveEntries(book, includeDeleted = true).filter { !it.simulator && it.id in excluded }
-        val eligible = review.entries.filterNot { !it.simulator && it.id in excluded }
+        val previous = existing + effectiveEntries(book, includeDeleted = true).filter { !it.simulator && it.id in excluded } +
+            book.list("simulatorFlights").map { Entry(true, it) }
+        val deletedSessions = book.deletedFlightIDs()
+        val eligible = review.entries.filterNot { if (it.simulator) it.id in deletedSessions else it.id in excluded }
         val overlap = io { reconcileRosterImports(review.copy(entries = eligible), previous, regoLookup::airport) }
         val links = overlap.links.associate { it.source.id to it.savedID }
         val verified = eligible.map { incoming ->
@@ -953,9 +1428,12 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
             return rosterIDs.count { (source, saved) -> source in known || source in found || saved in found }
         }
         progress(RosterSyncProgress.matching(flights.size, known.size, RegistrationProgress(RegistrationStage.LOCAL, emptyList())))
+        val providers = Provider.entries.filter(::providerEnabledForSync).mapNotNull { provider ->
+            providerAccess(provider)?.let { provider to it }
+        }.toMap()
         val task = viewModelScope.async(Dispatchers.IO) {
             runInterruptible {
-                regoLookup.rosterImport(existing, registrationArchive(), verified, review.coveredRosterDates) { update ->
+                regoLookup.rosterImport(existing, registrationArchive(), verified, review.coveredRosterDates, providers = providers) { update ->
                     latest.set(update.matches)
                     viewModelScope.launch {
                         if (earlyReview === early && !early.isCompleted) {
@@ -1035,6 +1513,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
     fun clearFlightAndSimulatorEntries(onDone: () -> Unit) = save("Clear entries") {
         check(!webSyncMutex.isLocked) { "Wait for device sync to finish, then try again." }
         commit(clearedLogbookEntries(book, cwp::isSimulatorDuty))
+        forgetJRosterConnection(revokeRelay = true)
         setAutoSync(false)
         setAutoCloud(false)
         pendingSync = null
@@ -1047,6 +1526,7 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
 
     fun replaceWithEmpty() = save("Reset logbook") {
         commit(emptyBook(), restore = true)
+        forgetJRosterConnection(revokeRelay = true)
         secrets.clear()
         archiveFile.delete()
         recoveryFile.delete()
@@ -1056,6 +1536,8 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         cloudKey = null
         webEnabled = false
         pairedIPad = false
+        iPadJRosterStatus = null
+        iPadCloudBackupSettings = null
         cloudConnected = false
         automaticSync = false
         automaticCloud = false
@@ -1064,7 +1546,6 @@ internal class LogbookState(application: Application) : AndroidViewModel(applica
         groups = emptyList()
         customAircraft = emptyList()
         lastSharedReport = null
-        lastCloudBackup = null
         pair = null
         cwpAccount = null
         signInCode = null

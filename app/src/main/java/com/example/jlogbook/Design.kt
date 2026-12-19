@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -29,6 +30,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -76,8 +78,9 @@ internal val Font = FontFamily.SansSerif
 
 @Composable internal fun Txt(
     value: String, size: Int = 15, modifier: Modifier = Modifier, bold: Boolean = false,
-    color: Color = PaletteNow.current.text, lines: Int = Int.MAX_VALUE
+    color: Color = PaletteNow.current.text, lines: Int = Int.MAX_VALUE, alignment: TextAlign? = null
 ) = Text(value, modifier, color = color, maxLines = lines, overflow = TextOverflow.Ellipsis,
+    textAlign = alignment,
     style = TextStyle(fontFamily = Font, fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal,
         fontSize = size.sp, lineHeight = (size * 1.25).sp))
 
@@ -221,9 +224,13 @@ internal val Font = FontFamily.SansSerif
     }
 }
 
-@Composable internal fun Search(value: String, change: (String) -> Unit, hint: String) {
+@Composable internal fun Search(value: String, change: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
+                                onSearch: (() -> Unit)? = null) {
     val p = PaletteNow.current
-    TextField(value, change, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Txt(hint, 14, color = p.faint) },
+    TextField(value, change, modifier.fillMaxWidth(), singleLine = true, placeholder = { Txt(hint, 14, color = p.faint) },
+        keyboardOptions = if (onSearch == null) KeyboardOptions.Default
+            else KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() }),
         leadingIcon = { Glyph("search", p.muted) },
         trailingIcon = if (value.isNotBlank()) { { IconButton({ change("") }) { Glyph("close", p.muted) } } } else null,
         textStyle = TextStyle(fontSize = 14.sp, fontFamily = Font),
@@ -328,12 +335,14 @@ internal val inputTextStyle = TextStyle(fontSize = 15.sp, fontFamily = Font)
 
 @Composable internal fun ToggleRow(title: String, checked: Boolean, subtitle: String? = null, onChange: (Boolean) -> Unit) {
     val p = PaletteNow.current
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(checked, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Txt(title, 14, bold = true)
             subtitle?.let { Txt(it, 12, color = p.muted) }
         }
-        Switch(checked, onChange, colors = SwitchDefaults.colors(checkedTrackColor = p.blue, checkedThumbColor = Color.White))
+        Switch(checked, onCheckedChange = null,
+            colors = SwitchDefaults.colors(checkedTrackColor = p.blue, checkedThumbColor = Color.White))
     }
 }
 

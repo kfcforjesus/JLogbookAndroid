@@ -336,6 +336,14 @@ const FlightData = (() => {
     const separators = clean.split(/\r?\n/, 1)[0].includes('\t') ? ['\t', ',', ';'] : [',', '\t', ';'];
     for (const separator of separators) {
       const records = readGrid(clean, separator);
+      if (separator === ',' && normalHeader(records[0]?.values[0] || '') === 'jlogbookimport') {
+        if (records[0].values[1]?.trim() !== '1') throw new Error('This JLogbook Import file uses an unsupported version.');
+        const headers = (records[1]?.values || []).map(normalHeader);
+        if (!['kind', 'entryid', 'date', 'minutes'].every(name => headers.includes(name))) {
+          throw new Error('The JLogbook Import file needs Kind, Entry ID, Date and Minutes columns.');
+        }
+        return {headers, records: records.slice(2), converted: true};
+      }
       const headerIndex = records.findIndex(({values}) => {
         const names = values.map(normalHeader);
         return names.some(name => ['date', 'flightdate'].includes(name)) && names.some(name => durationColumns.includes(name));
@@ -351,9 +359,12 @@ const FlightData = (() => {
             if (info.aircraftid && (info.typecode || info.model)) aircraft.set(info.aircraftid.toUpperCase(), info);
           }
         }
-        return {headers: records[headerIndex].values.map(normalHeader), records: records.slice(headerIndex + 1),
+        const header = records[headerIndex].values;
+        const headers = header.map(normalHeader);
+        return {headers, records: records.slice(headerIndex + 1),
           monthFirst: /foreflight/i.test(clean.slice(0, 60)), aircraft,
-          logTen: /^\s*flight_flightdate$/i.test(records[headerIndex].values[0])};
+          logTen: header.some(value => /^\s*flight_/i.test(value)),
+          dynamicLogTen: ['date', 'totaltime', 'night', 'picp1crew', 'sicp2crew'].every(field => headers.includes(field))};
       }
     }
     throw new Error('The file needs a Date column and a flight or simulator duration column. Use the JLogbook template for column names.');
@@ -400,10 +411,25 @@ const FlightData = (() => {
     return match[1].padStart(2, '0') + ':' + match[2];
   }
 
+  const timeOnly = time => /^(?:\d{1,2}:|\d{3,4}$)/.test(time);
+  const isoMinute = instant => new Date(Math.round(instant / 60000) * 60000).toISOString();
+
+  function importInstant(time, day, assumeUTC) {
+    const zoned = /[Zz]$|[+-]\d{2}:?\d{2}$/.test(time);
+    if (!zoned && !assumeUTC) return NaN;
+    if (/^\d{3,4}$/.test(time)) time = time.padStart(4, '0').replace(/^(\d{2})(\d{2})$/, '$1:$2');
+    if (/^\d{1,2}:[0-5]\d(?::[0-5]\d)?$/.test(time)) {
+      const [hour, minute, second = 0] = time.split(':').map(Number);
+      return hour < 24 ? Date.parse(day + 'T00:00:00Z') + (3600 * hour + 60 * minute + second) * 1000 : NaN;
+    }
+    return /^\d{4}-\d{2}-\d{2}[T ]\d\d:\d\d/.test(time)
+      ? Date.parse(zoned ? time : time.replace(' ', 'T') + 'Z') : NaN;
+  }
+
   const combinedLines = value => value.split(/[\n;]+/).map(item => item.trim()).filter(Boolean);
 
   // Preserves LogTen flight, simulator and credit fields in the same units as the native importer.
-  function decodeLogTen(headers, record, options = {}) {
+  function decodeLogTen(headers, record, {dynamic = false, dateOrder, clockZone} = {}) {
     const columns = new Map(headers.map((key, index) => [key, (record.values[index] || '').trim()]));
     const get = key => {
       const value = columns.get(key) || '';
@@ -411,19 +437,19 @@ const FlightData = (() => {
     };
     const min = key => importMinutes(get(key));
     const count = key => /^\d+$/.test(get(key)) ? Number(get(key)) : null;
-    const type = get('type');
-    if (type && type !== '0' && type !== '3') throw new Error('Non-flying entry.');
-    const date = importDate(get('flightdate'), options.dateOrder === 'Month first');
-    const registration = get('aircraftaircraftid');
+    const type = (get('entrytype') || get('type')).toLowerCase();
+    if (type && !['0', '3', 'flight', 'sim', 'simulator'].includes(type)) throw new Error('Non-flying entry.');
+    const date = importDate(get('flightdate') || get('date'), dateOrder === 'Month first');
+    const registration = get('aircraftaircraftid') || get('aircraftid');
     const literalRegistration = get('jlogregistrationliteral') === '1';
     const origin = get('from').toUpperCase();
     const destination = get('to').toUpperCase();
-    const number = get('flightnumber').toUpperCase();
-    const out = get('actualdeparturetime');
-    const arrival = get('actualarrivaltime');
+    const number = (get('flightnumber') || (dynamic ? get('flight') : '')).toUpperCase();
+    const out = get('actualdeparturetime') || get('out');
+    const arrival = get('actualarrivaltime') || get('in');
     const block = min('totaltime');
     const simulatorMinutes = min('simulator');
-    const actual = min('actualinstrument');
+    const actual = min('actualinstrument') ?? min('actualinst');
     const simulated = min('simulatedinstrument');
     const groundInstrument = min('instrumentgroundtime') ?? simulated;
     const allocation = {};
@@ -438,71 +464,74 @@ const FlightData = (() => {
       !Object.keys(allocation).length && !instructor && !examiner && (min('ground') || get('instrumentgroundtime') ||
       !(origin || destination || get('route') || out || arrival || registration || number ||
         get('aircrafttypeselectedcategory') || get('aircrafttypeselectedaircraftclass')));
-    const sim = type === '3' || (!block && simulatorMinutes > 0) || trainingOnly;
+    const simulatorDevice = /(?:^|\s)(?:SIM(?:ULATOR)?|FFS|FTD|AATD|BATD|FSTD)(?:[ -]?\d+[A-Z]?)?(?:\s|$)/i;
+    const hasAirports = Boolean(origin && destination);
+    const hasClocks = Boolean(out && arrival);
+    const sectorWithSeparateCredits = hasAirports && origin !== destination && block > simulatorMinutes &&
+      Object.values(allocation).some(credit => credit.minutes === block);
+    const flightEvidence = block > 0 && (registration && (hasAirports || hasClocks) ||
+      hasAirports && origin !== destination && hasClocks || sectorWithSeparateCredits);
+    const sim = ['3', 'sim', 'simulator'].includes(type) || simulatorDevice.test(registration) ||
+      simulatorDevice.test(get('equipmenttype')) || (simulatorMinutes > 0 && !flightEvidence) || trainingOnly;
     const kind = sim ? 'simulator' : 'flight';
-    const instant = (time, day) => {
-      if (options.clockZone === 'Unknown zone' && !/[Zz]$|[+-]\d{2}:?\d{2}$/.test(time)) return NaN;
-      if (/^\d{1,2}:[0-5]\d(?::[0-5]\d)?$/.test(time)) {
-        const [h, m, s = 0] = time.split(':').map(Number);
-        return h < 24 ? Date.parse(day + 'T00:00:00Z') + (3600 * h + 60 * m + s) * 1000 : NaN;
-      }
-      return /^\d{4}-\d{2}-\d{2}[T ]\d\d:\d\d/.test(time)
-        ? Date.parse(/[Zz]$|[+-]\d{2}:?\d{2}$/.test(time) ? time : time.replace(' ', 'T') + 'Z') : NaN;
-    };
-    const start = instant(out, date);
-    let end = instant(arrival, date);
-    if (end <= start && /^\d{1,2}:/.test(arrival)) end += dayMillis;
+    const assumeUTC = clockZone === 'UTC' || !dynamic && clockZone !== 'Unknown zone';
+    const start = importInstant(out, date, assumeUTC);
+    let end = importInstant(arrival, date, assumeUTC);
+    if (end <= start && /^(?:\d{1,2}:|\d{3,4}$)/.test(arrival)) end += dayMillis;
     const observed = Math.round((end - start) / 60000);
     const timed = sim ? Number.isFinite(start) && start <= Date.now() :
       observed > 0 && observed < 1440 && end <= Date.now() && (!block || block === observed) &&
       Math.round(end / 60000) - Math.round(start / 60000) === observed;
-    const instrumentMinutes = sim ? min('jlogsimulatorinstrument') ?? groundInstrument :
+    const instrumentMinutes = sim ? min('jlogsimulatorinstrument') ?? groundInstrument ?? actual :
       actual == null && simulated == null ? null : (actual || 0) + (simulated || 0);
     const instructorMinutes = sim ? min('sfi') || instructor : instructor;
     const minutes = sim ? (trainingOnly ? groundInstrument : simulatorMinutes || block ||
       Math.max(instrumentMinutes || 0, instructorMinutes || 0, ...Object.values(allocation).map(credit => credit.minutes))) :
       block || (timed ? observed : 0);
-    if (!minutes || minutes >= 1440) throw new Error('A positive flight or simulator duration under 24 hours is required.');
+    if (!minutes || (!sim && minutes >= 1440)) throw new Error('A positive entry duration is required, up to 24 hours for a simulator session.');
     const day = min('day');
-    const nightMinutes = min('night') ?? (day === null ? 0 : minutes - day);
-    if (nightMinutes < 0 || nightMinutes > minutes || day !== null && day + nightMinutes !== minutes) {
+    const nightMinutes = min('night') ?? (day !== null ? minutes - day : sim || dynamic ? null : 0);
+    if (nightMinutes !== null && (nightMinutes < 0 || nightMinutes > minutes || day !== null && day + nightMinutes !== minutes)) {
       throw new Error('Day and night time must add up to the logged duration.');
     }
-    const crossCountryMinutes = min('crosscountry');
+    const crossCountryMinutes = min('crosscountry') ?? min('xc');
     const fullBlock = Object.values(allocation).filter(credit => credit.minutes === minutes);
-    if (fullBlock.length === 1) {
+    if (!sim && fullBlock.length === 1) {
       fullBlock[0].nightMinutes ??= nightMinutes;
       fullBlock[0].crossCountryMinutes = crossCountryMinutes;
     }
     const engine = normalHeader(get('aircrafttypeselectedaircraftclass'));
-    const approaches = Array.from({length: 10}, (_, index) => get('selectedapproach' + (index + 1))).filter(Boolean);
+    const approaches = Array.from({length: 10}, (_, index) => get('selectedapproach' + (index + 1)) || get('approach' + (index + 1))).filter(Boolean);
     const legs = get('route').split(' / ').map(leg => leg.split('→').map(airport => airport.trim().toUpperCase()));
     const route = legs.every(leg => leg.length === 2 && leg.every(airport => /^[A-Z0-9]{2,8}$/.test(airport)))
       ? legs : [[origin, destination]];
     const iso = instant => new Date(Math.round(instant / 60000) * 60000).toISOString();
-    const pilotFlying = get('pilotflyingcapacity').toLowerCase();
+    const pilotFlying = (get('pilotflyingcapacity') || get('pilotflying')).toLowerCase();
     return {kind, source: 'logten', format: 'detailed', sourceKey: get('key'), id: '',
       date: timed ? iso(start).slice(0, 10) : date, minutes, nightMinutes,
-      conditions: nightMinutes === minutes ? 'night' : nightMinutes ? 'both' : 'day',
-      aircraftType: get('aircrafttypetype') || get('aircrafttypemodel'), registration: normalizedRegistration(registration, literalRegistration),
-      literalRegistration, number, route, allocation, instructorMinutes, examinerMinutes: sim ? null : examiner, instrumentMinutes,
+      conditions: nightMinutes === null ? '' : nightMinutes === minutes ? 'night' : nightMinutes ? 'both' : 'day',
+      aircraftType: get('aircrafttypetype') || get('aircrafttypemodel') || get('aircrafttype'),
+      registration: normalizedRegistration(registration, literalRegistration),
+      literalRegistration, number, route, allocation, instructorMinutes, examinerMinutes: examiner, instrumentMinutes,
       engineClass: engine.startsWith('singleengine') ? 'single' : engine.startsWith('multiengine') ? 'multi' : '',
       timing: timed ? 'times' : 'duration', offTime: timed ? iso(start).slice(11, 16) : '',
       onTime: timed && !sim ? iso(end).slice(11, 16) : '', arrivalDate: timed && !sim ? iso(end).slice(0, 10) : '',
       activity: get('activity') || get('remarks'), location: get('simulatorlocation'),
-      pic: get('selectedcrewpic'), copilot: get('selectedcrewsic'),
+      pic: get('selectedcrewpic') || get('picp1crew'), copilot: get('selectedcrewsic') || get('sicp2crew'),
       remarks: [get('remarks'), get('route') && 'Route · ' + get('route'), get('customnote1') && 'LogTen note · ' + get('customnote1')]
         .filter(Boolean).join('\n'),
       approaches, approachConducted: approaches.length > 0,
       crew: ['','2','3','4'].map(suffix => get('selectedcrewrelief' + suffix)).filter(Boolean),
       logTen: {actualInstrumentMinutes: actual, simulatedInstrumentMinutes: simulated, simulatorMinutes, ifrMinutes: min('ifr'),
-        dayTakeoffs: count('daytakeoffs'), nightTakeoffs: count('nighttakeoffs'), dayLandings: count('daylandings'),
-        nightLandings: count('nightlandings'), student: get('selectedcrewstudent'), reportedOut: !timed && out || null,
+        dayTakeoffs: count('daytakeoffs') ?? count('dayto'), nightTakeoffs: count('nighttakeoffs') ?? count('nightto'),
+        dayLandings: count('daylandings') ?? count('dayldg'), nightLandings: count('nightlandings') ?? count('nightldg'),
+        student: get('selectedcrewstudent'), observer: get('observer'), unreportedNightTime: !sim && dynamic && nightMinutes === null,
+        reportedOut: !timed && out || null,
         reportedIn: !timed && arrival || null, pilotFlying: ['1','yes','true'].includes(pilotFlying) ? true :
           ['0','no','false'].includes(pilotFlying) ? false : null}};
   }
 
-  function decodeRow(headers, record, monthFirst, aircraft) {
+  function decodeRow(headers, record, monthFirst, aircraft, options, dynamicLogTen) {
     const values = new Map(headers.map((header, index) => [header, (record.values[index] || '').trim()]));
     const get = (...aliases) => {
       const value = aliases.map(alias => values.get(normalHeader(alias))).find(Boolean) || '';
@@ -523,11 +552,16 @@ const FlightData = (() => {
     const minutes = importMinutes(get('Minutes', 'Duration minutes'), true) ?? (kind === 'simulator' ? simMinutes : null) ??
       importMinutes(get('Total Time', 'Total Flight Time', 'Block Time', 'Flight Time', 'Duration', 'Total'));
     if (!minutes) throw new Error('A positive flight or simulator duration is required.');
-    const nightMinutes = importMinutes(get('Night minutes'), true) ?? importMinutes(get('Night', 'Night time'));
-    const conditions = get('Conditions').toLowerCase() || (nightMinutes === minutes ? 'night' : nightMinutes ? 'both' : 'day');
-    const type = (get('Aircraft type', 'Aircraft Model', 'Type Code', 'Aircraft make and model', 'Selected aircraft type', 'Aircraft Type Type', 'Model') ||
+    const daylight = importMinutes(get('Day', 'Day time'));
+    const nightMinutes = importMinutes(get('Night minutes'), true) ?? importMinutes(get('Night', 'Night time')) ??
+      (daylight === null ? null : minutes - daylight);
+    if (nightMinutes !== null && (nightMinutes < 0 || nightMinutes > minutes ||
+      daylight !== null && daylight + nightMinutes !== minutes)) throw new Error('Day and night time must add up to the logged duration.');
+    const conditions = get('Conditions').toLowerCase() ||
+      (dynamicLogTen && nightMinutes === null ? '' : nightMinutes === minutes ? 'night' : nightMinutes ? 'both' : 'day');
+    const type = (get('Aircraft type', 'Aircraft Model', 'Type Code', 'Aircraft make and model', 'Selected aircraft type', 'Aircraft Type Type', 'Type', 'Model') ||
       device?.typecode || device?.model || '').toUpperCase();
-    if (!type) throw new Error('Aircraft type is required. Add the type from your aircraft table if it is in a separate section.');
+    if (!type && !dynamicLogTen) throw new Error('Aircraft type is required. Add the type from your aircraft table if it is in a separate section.');
     const chosen = get('Capacity').toLowerCase().replace(/[^a-z]/g, '');
     const aliases = {pic: 'pic', pilotincommand: 'pic', copilot: 'copilot', sic: 'copilot', picus: 'picus', dual: 'dual', dualreceived: 'dual'};
     const allocation = {};
@@ -540,27 +574,33 @@ const FlightData = (() => {
     }
     const instructor = importMinutes(get('Instructor minutes'), true) ?? importMinutes(get('Dual Given', 'Instructor'));
     const examiner = importMinutes(get('Examiner minutes'), true);
-    if (!Object.keys(allocation).length && !instructor && !examiner) {
+    if (!Object.keys(allocation).length && !instructor && !examiner && (!dynamicLogTen || chosen)) {
       if (!chosen || !aliases[chosen]) throw new Error('Supply a Capacity or credited minutes for this entry.');
       allocation[aliases[chosen]] = {minutes, nightMinutes: nightMinutes ?? null,
         crossCountryMinutes: importMinutes(get('Cross Country', 'Cross-country time'))};
     }
-    const start = get('Off-block UTC');
-    const end = get('On-block UTC');
-    if (kind === 'flight' && Boolean(start) !== Boolean(end)) throw new Error('Provide both off-block and on-block UTC times.');
-    const canTime = kind === 'simulator' ? Boolean(start) : Boolean(start && end);
+    const utcOut = get('Off-block UTC', 'Block out time UTC', 'Block out time');
+    const utcIn = get('On-block UTC', 'Block in time UTC', 'Block in time');
+    const start = utcOut || get('Actual departure time', 'Time out', 'Off block', 'Out');
+    const end = utcIn || get('Actual arrival time', 'Time in', 'On block', 'In');
+    const declaredArrival = get('Arrival date');
+    const arrivalDay = declaredArrival ? importDate(declaredArrival, monthFirst) : date;
+    const departureTime = importInstant(start, date, Boolean(utcOut) || options.clockZone === 'UTC');
+    let arrivalTime = importInstant(end, arrivalDay, Boolean(utcIn) || options.clockZone === 'UTC');
+    if (!declaredArrival && arrivalTime <= departureTime && timeOnly(end)) arrivalTime += dayMillis;
+    const canTime = kind === 'simulator' ? Number.isFinite(departureTime) && departureTime <= Date.now() :
+      Number.isFinite(departureTime) && arrivalTime > departureTime && arrivalTime <= Date.now() &&
+      Math.round(arrivalTime / 60000) - Math.round(departureTime / 60000) === minutes;
     const timed = canTime && kind === 'flight';
-    const arrivalDate = timed ? (get('Arrival date') ? importDate(get('Arrival date'), monthFirst) :
-      importClock(end) <= importClock(start) ? new Date(Date.parse(date) + dayMillis).toISOString().slice(0, 10) : date) : '';
-    if (timed && Math.round((Date.parse(arrivalDate + 'T' + importClock(end) + ':00Z') -
-        Date.parse(date + 'T' + importClock(start) + ':00Z')) / 60000) !== minutes) {
-      throw new Error('Duration does not match the UTC block times.');
+    if (!dynamicLogTen && kind === 'flight' && (utcOut || utcIn) && !timed) {
+      throw new Error('Provide both UTC block times and make sure they agree with the logged duration.');
     }
     const engine = normalHeader(get('Engines', 'Engine class', 'Category class', 'Aircraft type category class') || device?.categoryclass || '');
     const engineClass = ['single', 'singleengine', 'singleengineland', 'singleenginesea', 'asel', 'ases', '1'].includes(engine) ? 'single'
       : ['multi', 'multiengine', 'multiengineland', 'multienginesea', 'amel', 'ames', '2'].includes(engine) ? 'multi' : '';
     return {
-      kind, date, minutes, aircraftType: type, nightMinutes, conditions, allocation, instructorMinutes: instructor,
+      kind, date: canTime ? isoMinute(departureTime).slice(0, 10) : date, minutes, aircraftType: type, nightMinutes, conditions, allocation,
+      source: dynamicLogTen ? 'logten' : '', instructorMinutes: instructor,
       examinerMinutes: examiner, instrumentMinutes: importMinutes(get('Instrument minutes'), true) ??
         importMinutes(get('Instrument time', 'Actual Instrument', 'Simulated Instrument', 'Instrument Ground')),
       number: get('Flight number', 'Flight No').toUpperCase(),
@@ -568,11 +608,94 @@ const FlightData = (() => {
       registration, engineClass, literalRegistration: get('Literal registration') === '1',
       activity: get('Activity', 'Training activity', 'Comments') || (kind === 'simulator' ? 'Simulator training' : ''),
       location: get('Location', 'Simulator location', 'Sim location'),
-      pic: get('PIC name', 'Pilot in command'), copilot: get('Co-pilot name', 'SIC name'), remarks: get('Remarks', 'Comments'),
+      pic: get('PIC/P1 Crew', 'PIC name', 'Pilot in command'), copilot: get('SIC/P2 Crew', 'Co-pilot name', 'SIC name'),
+      remarks: get('Remarks', 'Comments'),
       approaches: combinedLines(get('Approaches')), approachConducted: Boolean(get('Approaches')),
-      crew: combinedLines(get('Operating crew')), timing: canTime ? 'times' : 'duration', offTime: canTime ? importClock(start) : '',
-      onTime: timed ? importClock(end) : '', arrivalDate, format: 'detailed', id: get('Entry ID'),
+      crew: combinedLines(get('Operating crew')), timing: canTime ? 'times' : 'duration', offTime: canTime ? isoMinute(departureTime).slice(11, 16) : '',
+      onTime: timed ? isoMinute(arrivalTime).slice(11, 16) : '', arrivalDate: timed ? isoMinute(arrivalTime).slice(0, 10) : '',
+      format: 'detailed', id: get('Entry ID'),
+      logTen: dynamicLogTen ? {reportedOut: !timed && start || null, reportedIn: !timed && end || null,
+        unreportedNightTime: kind === 'flight' && nightMinutes === null, observer: get('Observer'), simulatorMinutes: simMinutes} : undefined,
     };
+  }
+
+  // Reads the versioned JLogbook conversion template with ISO dates and whole minutes.
+  function decodeConverted(headers, record) {
+    const values = new Map(headers.map((header, index) => [header, (record.values[index] || '').trim()]));
+    const get = name => (values.get(normalHeader(name)) || '').replace(/^'(?=[=+\-@])/, '');
+    const whole = name => {
+      const value = get(name);
+      if (!value) return null;
+      if (!/^\d+$/.test(value) || Number(value) > 1440) throw new Error('Enter whole minutes for duration and credit fields.');
+      return Number(value);
+    };
+    const day = name => {
+      const value = get(name);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Enter a date as YYYY-MM-DD.');
+      return importDate(value, false);
+    };
+    const kind = get('Kind').toLowerCase();
+    const id = get('Entry ID');
+    if (!['flight', 'simulator'].includes(kind) || !id) throw new Error('Enter a unique Entry ID and set Kind to flight or simulator.');
+    const date = day('Date');
+    const minutes = whole('Minutes');
+    if (!minutes || (kind === 'flight' && minutes >= 1440)) throw new Error('A completed entry needs a valid duration.');
+    const nightMinutes = whole('Night minutes');
+    const instrumentMinutes = whole('Instrument minutes');
+    if (nightMinutes > minutes || instrumentMinutes > minutes) throw new Error('Night and instrument minutes must fit within the duration.');
+    const conditions = nightMinutes === null ? '' : nightMinutes === 0 ? 'day' : nightMinutes === minutes ? 'night' : 'both';
+    const allocation = {};
+    for (const [role, prefix] of Object.entries(csvPrefixes)) {
+      const amount = whole(prefix + ' minutes');
+      const night = whole(prefix + ' night minutes');
+      const crossCountry = whole(prefix + ' cross-country minutes');
+      if (night > (amount ?? 0) || crossCountry > (amount ?? 0)) throw new Error('Night and cross-country credits must fit within the capacity time.');
+      if (amount) allocation[role] = {minutes: amount, nightMinutes: night ?? (amount === minutes ? nightMinutes : null), crossCountryMinutes: crossCountry};
+    }
+    const capacity = normalHeader(get('Capacity'));
+    if (!Object.keys(allocation).length && capacity) {
+      if (!Object.hasOwn(csvPrefixes, capacity)) throw new Error('Use PIC, Co-pilot, PICUS or Dual as the capacity.');
+      allocation[capacity] = {minutes, nightMinutes};
+    }
+    const instructorMinutes = whole('Instructor minutes');
+    const examinerMinutes = whole('Examiner minutes');
+    if (instructorMinutes > minutes || examinerMinutes > minutes ||
+        Object.values(allocation).reduce((sum, credit) => sum + credit.minutes, 0) > minutes) {
+      throw new Error('Pilot credit must be within the duration of the entry.');
+    }
+
+    const off = get('Off-block UTC');
+    const on = get('On-block UTC');
+    const arrival = get('Arrival date');
+    const offTime = off ? importClock(off) : '';
+    let onTime = '', arrivalDate = '';
+    if (kind === 'flight' && (off || on || arrival)) {
+      if (!off || !on) throw new Error('Provide both UTC block times and make sure they match the logged minutes.');
+      onTime = importClock(on);
+      arrivalDate = arrival ? day('Arrival date') :
+        onTime <= offTime ? new Date(Date.parse(date) + dayMillis).toISOString().slice(0, 10) : date;
+      const end = Date.parse(arrivalDate + 'T' + onTime + ':00Z');
+      if (end > Date.now() || (end - Date.parse(date + 'T' + offTime + ':00Z')) / 60000 !== minutes) {
+        throw new Error('Provide both UTC block times and make sure they match the logged minutes.');
+      }
+    }
+    const routeText = get('Route sectors');
+    const route = routeText ? routeText.split(';').map(leg => leg.split('>').map(port => port.trim().toUpperCase())) :
+      [[get('Departure').toUpperCase(), get('Arrival').toUpperCase()]];
+    if (route.length > 24 || route.some(leg => leg.length !== 2 ||
+        leg.some(port => (routeText || port) && !/^[A-Z0-9]{2,8}$/.test(port)))) {
+      throw new Error('Enter route sectors as YSSY>YMML; YMML>YSSY.');
+    }
+    const engines = normalHeader(get('Engines'));
+    const engineClass = engines.startsWith('single') ? 'single' : engines.startsWith('multi') ? 'multi' : '';
+    const approaches = combinedLines(get('Approaches'));
+    return {kind, id, source: 'jlogbook', date, minutes, nightMinutes, conditions, allocation, instructorMinutes,
+      examinerMinutes, instrumentMinutes, aircraftType: get('Aircraft type').toUpperCase(), engineClass,
+      number: get('Flight number').toUpperCase(), route, registration: get('Registration').toUpperCase(),
+      literalRegistration: get('Literal registration') === '1', activity: get('Activity'), location: get('Location'),
+      pic: get('PIC name'), copilot: get('Co-pilot name'), remarks: get('Remarks'), approaches,
+      approachConducted: approaches.length > 0, crew: combinedLines(get('Operating crew')),
+      timing: offTime ? 'times' : 'duration', offTime, onTime, arrivalDate, format: 'detailed'};
   }
 
   const fingerprint = (entry, type = aircraftName(entry.aircraftType)) => {
@@ -586,7 +709,7 @@ const FlightData = (() => {
   };
 
   async function importRows(source, existing, options = {}) {
-    const {headers, records, monthFirst, aircraft, logTen} = importGrid(source);
+    const {headers, records, monthFirst, aircraft, logTen, dynamicLogTen, converted} = importGrid(source);
     if (!records.length || records.length > 10000) throw new Error('Choose a file with 1 to 10,000 entry rows.');
     const fingerprints = new Set(existing.map(entry => fingerprint(entry)));
     const ids = new Set(existing.map(entry => entry.id.toLowerCase()));
@@ -594,9 +717,16 @@ const FlightData = (() => {
     for (const record of records) {
       try {
         const ordered = options.dateOrder === 'Month first' ? true : options.dateOrder === 'Day first' ? false : monthFirst;
-        const entry = logTen ? decodeLogTen(headers, record, options) : decodeRow(headers, record, ordered, aircraft);
+        const entry = converted ? decodeConverted(headers, record) :
+          logTen || dynamicLogTen ? decodeLogTen(headers, record, {...options, dynamic: dynamicLogTen}) :
+          decodeRow(headers, record, ordered, aircraft, options, dynamicLogTen);
+        entry.sourceFormat = converted ? 'JLogbook Import' : logTen ? 'LogTen' : dynamicLogTen ? 'LogTen Dynamic Export' : monthFirst ? 'ForeFlight' : 'Logbook file';
         const key = fingerprint(entry);
-        if (logTen && entry.sourceKey) {
+        if (converted) {
+          const prefix = entry.kind === 'flight' ? 'logbook-import/' : 'simulator-import/';
+          const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('JLogbook Import\u001f' + entry.id));
+          entry.id = prefix + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+        } else if (logTen && entry.sourceKey) {
           const prefix = entry.kind === 'flight' ? 'logbook-import/' : 'simulator-import/';
           const storedID = new RegExp('^' + prefix + '[0-9a-f]{64}$|^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', 'i');
           if (storedID.test(entry.sourceKey)) entry.id = entry.sourceKey;
@@ -607,12 +737,16 @@ const FlightData = (() => {
         } else if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(entry.id)) {
           const identity = fingerprint(entry, entry.aircraftType);
           const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('jlog-web-import:' + identity)));
-          hash[6] = (hash[6] & 15) | 80;
-          hash[8] = (hash[8] & 63) | 128;
-          const hex = Array.from(hash.slice(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
-          entry.id = hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+          if ((logTen || dynamicLogTen) && entry.kind === 'simulator') {
+            entry.id = 'simulator-import/' + Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
+          } else {
+            hash[6] = (hash[6] & 15) | 80;
+            hash[8] = (hash[8] & 63) | 128;
+            const hex = Array.from(hash.slice(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
+            entry.id = hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+          }
         }
-        const duplicate = ids.has(entry.id.toLowerCase()) || (!entry.sourceKey && fingerprints.has(key));
+        const duplicate = ids.has(entry.id.toLowerCase()) || (!converted && !entry.sourceKey && fingerprints.has(key));
         delete entry.sourceKey;
         rows.push({line: record.line, entry: {...entry, aircraftType: aircraftName(entry.aircraftType)}, duplicate});
         ids.add(entry.id.toLowerCase());

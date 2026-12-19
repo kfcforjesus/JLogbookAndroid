@@ -91,7 +91,7 @@ internal data class RosterSyncProgress(
     }
 }
 
-@Composable internal fun RosterSyncProgressScreen(progress: RosterSyncProgress, canCancel: Boolean, cancel: () -> Unit, review: () -> Unit) {
+@Composable internal fun RosterSyncProgressScreen(progress: RosterSyncProgress, canCancel: Boolean, cancel: () -> Unit, review: () -> Unit, registrationOnly: Boolean = false) {
     val p = PaletteNow.current
     val motion = rememberInfiniteTransition(label = "Roster sync")
     val rotation by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(1150, easing = LinearEasing)), label = "Sync icon")
@@ -121,8 +121,8 @@ internal data class RosterSyncProgress(
                     Glyph("sync", Color.White, Modifier.size(27.dp).graphicsLayer { rotationZ = rotation })
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Txt("Roster Sync", 22, bold = true, color = Color.White)
-                    Txt(if (progress.fromPortal) "Downloading your CWP roster" else "Importing your roster PDF",
+                    Txt(if (registrationOnly) "Rego Sync" else "Roster Sync", 22, bold = true, color = Color.White)
+                    Txt(if (registrationOnly) "Checking imported flights" else if (progress.fromPortal) "Downloading your CWP roster" else "Importing your roster PDF",
                         13, bold = true, color = Color.White.copy(alpha = 0.82f))
                 }
                 Txt("%d:%02d".format(seconds / 60, seconds % 60), 12, bold = true, color = Color.White)

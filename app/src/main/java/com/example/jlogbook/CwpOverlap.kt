@@ -24,7 +24,11 @@ internal data class RosterReplacement(val saved: Entry, val source: Entry) {
 
 internal fun reconcileRosterImports(review: ImportReview, existing: List<Entry>, airport: (String) -> String): ImportReview {
     val flights = existing.filterNot(Entry::simulator)
-    val matches = review.entries.filterNot(Entry::simulator).associate { source ->
+    val incomingFlights = review.entries.filterNot(Entry::simulator)
+    val savedSimulators = existing.filter(Entry::simulator)
+    val simulatorIdentities = savedSimulators.flatMap { listOf(it.id, it.raw.text("cwpSourceSessionID")) }.toSet()
+    val simulators = savedSimulators.groupBy(Entry::date)
+    val matches = incomingFlights.associate { source ->
         val scores = flights.mapNotNull { saved -> rosterMatchScore(source, saved, airport)?.let { saved.id to it } }
         source.id to scores
     }
@@ -33,20 +37,57 @@ internal fun reconcileRosterImports(review: ImportReview, existing: List<Entry>,
         best to scores.count { it == best }
     }
     val links = mutableListOf<RosterLink>()
+    var recordedSimulators = 0
+    var ambiguous = 0
     val retained = review.entries.filter { source ->
+        if (source.simulator) {
+            val alreadyLogged = source.id in simulatorIdentities ||
+                simulators[source.date].orEmpty().any { saved -> sameRosterSimulator(source, saved) }
+            if (alreadyLogged) recordedSimulators++
+            return@filter !alreadyLogged
+        }
         val candidates = matches[source.id].orEmpty()
-        if (candidates.isEmpty()) true
-        else {
+        if (candidates.isEmpty()) {
+            val overlaps = flights.any { overlapsRosterFlight(source, it) } ||
+                incomingFlights.any { it.id != source.id && overlapsRosterFlight(source, it) }
+            if (overlaps) ambiguous++
+            !overlaps
+        } else {
             val score = candidates.maxOf { it.second }
             val matched = candidates.filter { it.second == score }.singleOrNull()
             if (matched != null && bestBySaved[matched.first] == (score to 1)) links += RosterLink(matched.first, source)
+            else ambiguous++
             false
         }
     }
-    val ambiguous = review.entries.size - retained.size - links.size
     val warnings = if (ambiguous == 0) review.warnings else
-        review.warnings + "$ambiguous roster sectors had more than one possible match. Check those sectors in Logbook."
-    return review.copy(entries = retained, warnings = warnings, duplicates = review.duplicates + links.size, links = links)
+        review.warnings + "$ambiguous roster sectors overlap or have uncertain matches. Check those sectors in Logbook."
+    return review.copy(entries = retained, warnings = warnings, duplicates = review.duplicates + links.size + recordedSimulators, links = links)
+}
+
+private fun overlapsRosterFlight(first: Entry, second: Entry): Boolean {
+    val start = first.off ?: return false
+    val end = first.on ?: return false
+    val otherStart = second.off ?: return false
+    val otherEnd = second.on ?: return false
+    return start < end && otherStart < otherEnd && start < otherEnd && otherStart < end
+}
+
+private fun sameRosterSimulator(source: Entry, saved: Entry): Boolean {
+    val linked = saved.raw.text("cwpSourceSessionID")
+    if (source.id == saved.id || source.id == linked) return true
+    if (!source.id.startsWith("roster-simulator/") || saved.id.startsWith("roster-simulator/") || linked.isNotBlank()) return false
+    val code = source.raw.text("rosterDutyCode")
+    val previousCode = saved.raw.text("rosterDutyCode")
+    if (previousCode.isNotBlank() && previousCode != code) return false
+    val port = source.raw.text("location")
+    val previousPort = saved.raw.text("location")
+    if (port.isNotBlank() && previousPort.isNotBlank() && !port.equals(previousPort, true)) return false
+    if (source.type.isNotBlank() && saved.type.isNotBlank() && !source.type.equals(saved.type, true)) return false
+    return code.isNotBlank() && code == previousCode ||
+        port.isNotBlank() && port.equals(previousPort, true) ||
+        source.type.isNotBlank() && source.type.equals(saved.type, true) ||
+        saved.type.isBlank() && previousPort.isBlank() && source.block == saved.block
 }
 
 private fun rosterMatchScore(source: Entry, saved: Entry, airport: (String) -> String): Int? {
@@ -116,6 +157,68 @@ internal fun applyRosterLink(saved: Entry, source: Entry, airport: (String) -> S
     raw.put("details", details)
     val current = saved.copy(raw = raw)
     return if (saved.registration.isBlank() && current.registration.isNotBlank()) setRegistration(current, current.registration) else current
+}
+
+// Matches imported flights to a unique saved sector before offering to fill its blanks.
+internal fun reconcileExternalImports(review: ImportReview, existing: List<Entry>, airport: (String) -> String): ImportReview {
+    val existingKeys = existing.map(Entry::key).toSet()
+    val savedFlights = existing.filterNot(Entry::simulator)
+    val byID = savedFlights.associateBy(Entry::id)
+    val rosterFlights = savedFlights.filter { it.rosterSourceID() != null }
+        .groupBy { airport(it.origin) to airport(it.destination) }
+    val links = mutableListOf<RosterLink>()
+    var ambiguous = 0
+    val retained = review.entries.filter { source ->
+        if (source.simulator) return@filter source.key !in existingKeys
+        val exact = byID[source.id]
+        val candidates = if (exact != null) listOf(exact to 100) else
+            rosterFlights[airport(source.origin) to airport(source.destination)].orEmpty().mapNotNull { flight ->
+                val roster = flight.copy(raw = flight.raw.copy().put("id", flight.rosterSourceID()))
+                rosterMatchScore(roster, source, airport)?.let { flight to it }
+            }
+        val maxScore = candidates.maxOfOrNull { it.second } ?: return@filter true
+        val match = candidates.singleOrNull { it.second == maxScore }?.first
+        if (match == null) ambiguous++
+        else links += RosterLink(match.id, source)
+        false
+    }
+    val uniqueLinks = links.groupBy(RosterLink::savedID).values.mapNotNull { it.singleOrNull() }
+    ambiguous += links.size - uniqueLinks.size
+    val warnings = if (ambiguous == 0) review.warnings else review.warnings +
+        "$ambiguous imported flights had overlapping matches. Check those flights in Logbook."
+    return review.copy(entries = retained, warnings = warnings, duplicates = review.duplicates + uniqueLinks.size, externalLinks = uniqueLinks)
+}
+
+// Fills fields the saved match leaves empty, preserving recorded values and manual edits.
+internal fun Entry.fillingImportedBlanks(source: Entry): Entry {
+    val values = raw.copy()
+    val detail = details.copy()
+    listOf("number", "aircraftType", "registration").forEach { key ->
+        source.raw.text(key).takeIf { it.isNotBlank() && values.text(key).isBlank() }?.let { values.put(key, it) }
+    }
+    listOf("engineClass", "picName", "copilotName", "remarks", "instrumentMinutes",
+        "instrumentApproachConducted", "logTen").forEach { key ->
+        if (detail.isNull(key) || detail.opt(key) == "") source.details.opt(key)?.let { detail.put(key, it) }
+    }
+    if (crew.isEmpty() && source.crew.isNotEmpty()) detail.put("operatingCrew", JSONArray(source.crew))
+    if ((detail.optJSONArray("approachProcedures")?.length() ?: 0) == 0 && detail.optBoolean("instrumentApproachConducted") &&
+        source.details.optBoolean("instrumentApproachConducted")) {
+        source.details.optJSONArray("approachProcedures")?.let { detail.put("approachProcedures", it) }
+    }
+    if (block == source.block) {
+        if (off == null && on == null && source.off != null && source.on != null) {
+            values.put("offBlock", source.off!!.apple()).put("onBlock", source.on!!.apple()).remove("loggedBlock")
+        }
+        if (night == null && source.night != null && allocations.values.all { it.isNull("nightMinutes") }) {
+            source.details.opt("conditions")?.let { detail.put("conditions", it) }
+            source.details.opt("blockLight")?.let { detail.put("blockLight", it) }
+        }
+        if (allocations.isEmpty() && instructor == 0 && examiner == 0 && source.allocations.isNotEmpty()) {
+            detail.put("pilotTimes", source.times).put("manuallyAssignedCWPCapacity", true)
+        }
+    }
+    val result = copy(raw = values.put("details", detail))
+    return if (result.registration.isBlank()) result else setRegistration(result, result.registration)
 }
 
 internal fun mergeRosterDays(previous: List<JSONObject>, incoming: List<JSONObject>): List<JSONObject> {

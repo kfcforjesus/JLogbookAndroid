@@ -135,8 +135,10 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
             } else {
                 val date = LocalDate.parse(joined)
                 val birthday = profile.number("dateOfBirth")?.instant()?.day() ?: LocalDate.of(1900, 1, 1)
-                require(date in birthday..today) { "Choose a joining date between your date of birth and today." }
-                val values = milestones.sortedBy { LocalDate.parse(it.start) }
+                require(date in maxOf(birthday, today.minusYears(40))..today ||
+                    date == history.number("joinedOn")?.instant()?.day()) { "Choose a joining date within the last 40 years." }
+                val previousRows = history.list("training").associateBy { it.text("id") }
+                val values = milestones.toList()
                 require(values.isNotEmpty() && values.filter { it.start == values.first().start }.any { it.fleet == fleet }) {
                     "Add the first training milestone on your joining fleet."
                 }
@@ -144,6 +146,12 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
                 require(keys.distinct().size == keys.size) { "Training on the same fleet needs different start dates." }
                 val rows = values.mapIndexed { index, event ->
                     val start = LocalDate.parse(event.start)
+                    val previous = values.getOrNull(index - 1)?.let { dateOrNull(it.checked) ?: LocalDate.parse(it.start) }
+                    val original = previousRows[event.id]
+                    val originalStart = original?.number("startedOn")?.instant()?.day()
+                    require(previous == null || start > previous || start == originalStart) {
+                        "Each training milestone must follow the preceding milestone."
+                    }
                     require(start in date..today) { "Training must start between your joining date and today." }
                     require(event.role != "Second Officer" || event.fleet in listOf("Airbus A330", "Boeing")) {
                         "Second Officer training is available on the A330 and 787."
@@ -152,7 +160,9 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
                     if (event.checked.isNotBlank()) {
                         val checked = LocalDate.parse(event.checked)
                         val later = values.drop(index + 1).firstOrNull { it.fleet == event.fleet }?.start?.let(LocalDate::parse)
-                        require(event.role == "Captain" && checked in start..today && (later == null || checked < later)) {
+                        require(event.role == "Captain" &&
+                            (checked in start.plusDays(1)..today && (later == null || checked < later) ||
+                                checked == original?.number("checkedToLineOn")?.instant()?.day() && start == originalStart)) {
                             "Check to line must be between this training milestone and the next."
                         }
                         row.put("checkedToLineOn", checked.apple())
@@ -189,7 +199,7 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
         } else {
             Panel {
                 PanelTitle("Company history", "calendar")
-                DateInput("Company joining date", joined, earliest = savedBirth ?: earliestBirth, latest = today) { joined = it; confirmed = false }
+                DateInput("Company joining date", joined, earliest = maxOf(savedBirth ?: earliestBirth, today.minusYears(40)), latest = today) { joined = it; confirmed = false }
                 Pick("Joining fleet", fleets[fleet].orEmpty(), fleets.values.toList()) {
                     fleet = fleets.entries.first { item -> item.value == it }.key
                     confirmed = false
@@ -214,8 +224,18 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
                             milestones[index] = event.copy(role = it, checked = event.checked.takeIf { _ -> it == "Captain" }.orEmpty())
                             confirmed = false
                         }
-                        DateInput("Training started", event.start, earliest = dateOrNull(joined) ?: earliestBirth, latest = today) { milestones[index] = event.copy(start = it); confirmed = false }
-                        if (event.role == "Captain") DateInput("Check to line (optional)", event.checked, earliest = dateOrNull(event.start) ?: earliestBirth, latest = today) {
+                        val previous = milestones.getOrNull(index - 1)?.let { dateOrNull(it.checked) ?: dateOrNull(it.start) }
+                        val minimum = maxOf(dateOrNull(joined) ?: earliestBirth, previous?.plusDays(1) ?: earliestBirth)
+                        val next = milestones.getOrNull(index + 1)?.let { dateOrNull(it.start) }?.minusDays(1) ?: today
+                        if (minimum <= next) DateInput("Training started", event.start, earliest = minimum, latest = next) {
+                            milestones[index] = event.copy(start = it, checked = event.checked.takeIf { check ->
+                                dateOrNull(check)?.let { day -> day > LocalDate.parse(it) } == true
+                            }.orEmpty())
+                            confirmed = false
+                        }
+                        val checkMinimum = dateOrNull(event.start)?.plusDays(1)
+                        if (event.role == "Captain" && checkMinimum != null && checkMinimum <= next)
+                            DateInput("Check to line (optional)", event.checked, earliest = checkMinimum, latest = next) {
                             milestones[index] = event.copy(checked = it); confirmed = false
                         }
                         ButtonTile("Remove milestone", modifier = Modifier.fillMaxWidth(), primary = false,
@@ -226,8 +246,11 @@ private data class TrainingDraft(val id: String, val fleet: String, val role: St
                     }
                 }
             }
-            ButtonTile("Add training", "plus", primary = false) {
-                val item = TrainingDraft(uuid(), fleet, "First Officer", joined, "")
+            val last = milestones.lastOrNull()
+            val start = if (last == null) dateOrNull(joined)
+                else (dateOrNull(last.checked) ?: dateOrNull(last.start))?.plusDays(1)
+            ButtonTile("Add training", "plus", primary = false, enabled = start != null && start <= today) {
+                val item = TrainingDraft(uuid(), fleet, "First Officer", start.toString(), "")
                 milestones.add(item)
                 expanded = item.id
                 confirmed = false

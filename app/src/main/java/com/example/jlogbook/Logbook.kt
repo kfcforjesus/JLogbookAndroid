@@ -71,6 +71,7 @@ internal fun aircraftName(value: String) = when (value.trim().uppercase(Locale.R
     "321", "A321", "A321CEO" -> "A321 CEO"
     "32N", "A32N", "A20N", "A320NEO" -> "A320 NEO"
     "32Q", "A32Q", "A21N", "A321NEO" -> "A321 NEO"
+    "788", "B788", "787-8", "BOEING787-8" -> "Boeing 787-8"
     else -> value.trim()
 }
 internal fun registration(value: String, literal: Boolean = false): String {
@@ -127,7 +128,8 @@ internal data class Entry(val simulator: Boolean, val raw: JSONObject, val histo
     val engine get() = details.text("engineClass")
     val edited get() = !simulator && history.any(JSONObject::isManualFlightEdit)
     val review get() = if (simulator) id.startsWith("simulator-import/") &&
-        (type.isBlank() || activity.isBlank() || conditions.isBlank() || allocations.isEmpty() && instructor == 0 && examiner == 0)
+        (type.isBlank() || off == null || block !in 1..1440 ||
+            maxOf(allocations.values.sumOf { it.whole("minutes") }, instructor, examiner) > block)
         else raw.optBoolean("reviewPending") || raw.optJSONObject("details") == null
     val searchable get() = listOf(title, type, registration, route, pic, copilot, crew.joinToString(), date?.label(), details.text("remarks"))
         .joinToString(" ")
@@ -139,6 +141,7 @@ internal fun JSONObject.deletedFlightIDs(): Set<String> =
 // Carries reversible roster actions in the same history as corrections on linked devices.
 internal enum class FlightRosterAction(val reason: String) {
     EXCLUDED("Excluded from logbook."),
+    CONVERTED("Converted to simulator."),
     RESTORED("Restored excluded flight."),
     REQUESTED("Requested replacement from roster."),
     REPLACED("Replaced from roster."),
@@ -152,9 +155,10 @@ private val rosterActions = FlightRosterAction.entries.associateBy(FlightRosterA
 private val rosterActionOrder = compareBy<JSONObject> { it.number("recordedAt") }.thenBy { it.text("id").uppercase() }
 
 internal fun JSONObject.excludedFlightIDs(): Set<String> = deletedFlightIDs().toMutableSet().apply {
+    val converted = mutableSetOf<String>()
     val actions = list("flightCorrections").filter {
         it.text("discardedDuplicateID").isNotBlank() ||
-            rosterActions[it.text("reason")] in setOf(FlightRosterAction.EXCLUDED, FlightRosterAction.RESTORED)
+            rosterActions[it.text("reason")] in setOf(FlightRosterAction.EXCLUDED, FlightRosterAction.RESTORED, FlightRosterAction.CONVERTED)
     }
     for (change in actions.sortedWith(rosterActionOrder)) {
         change.text("discardedDuplicateID").takeIf(String::isNotBlank)?.let { add(it) }
@@ -162,10 +166,12 @@ internal fun JSONObject.excludedFlightIDs(): Set<String> = deletedFlightIDs().to
         val ids = listOfNotNull(entry.id, entry.rosterSourceID())
         when (rosterActions[change.text("reason")]) {
             FlightRosterAction.EXCLUDED -> addAll(ids)
+            FlightRosterAction.CONVERTED -> converted.addAll(ids)
             FlightRosterAction.RESTORED -> removeAll(ids.toSet())
             else -> Unit
         }
     }
+    addAll(converted)
 }
 
 internal fun JSONObject.pendingRosterReplacementIDs(): Set<String> {
@@ -191,7 +197,11 @@ internal fun JSONObject.isManualFlightEdit(): Boolean = optBoolean("userEdited",
 internal fun effectiveEntries(book: JSONObject, includeDeleted: Boolean = false): List<Entry> = listOf(false, true).flatMap { sim ->
     val kind = if (sim) "simulator" else "flight"
     val histories = book.list(kind + "Corrections").groupBy { it.objectValue("replacement").text("id") }
-    val deleted = if (sim || includeDeleted) emptySet() else book.excludedFlightIDs()
+    val deleted = when {
+        sim -> book.deletedFlightIDs()
+        includeDeleted -> emptySet()
+        else -> book.excludedFlightIDs()
+    }
     book.list(if (sim) "simulatorFlights" else "flights").filter { it.text("id") !in deleted }.map { original ->
         val history = histories[original.text("id")].orEmpty()
         val changes = if (sim) history else history.filterNot(JSONObject::isRosterControl)
@@ -204,7 +214,7 @@ internal fun clearedLogbookEntries(book: JSONObject, isSimulatorDuty: (String) -
     book.copy().apply {
         listOf("flights", "simulatorFlights", "flightCorrections", "simulatorCorrections").forEach { put(it, JSONArray()) }
         listOf("openingBalance", "deletedFlightIDs", "registrationMatches", "literalRegistrationIDs",
-            "mainPortRegistrationMatches").forEach { remove(it) }
+            "mainPortRegistrationMatches", "jRosterCaptureDates", "connectedRosterCaptureDates").forEach { remove(it) }
         optJSONObject("roster")?.let { roster ->
             val days = roster.list("days")
             days.forEach { day ->
@@ -285,7 +295,7 @@ internal fun reconcileWebRecords(
     validateBook(remote)
     val saved = local.optJSONObject("openingBalance")
     val incoming = remote.optJSONObject("openingBalance")
-    val opening = if (incoming != null) mergeOpeningBalances(saved, incoming) else saved
+    val opening = reconcileOpeningTotals(saved, incoming)
     val (aligned, aliases) = reidentifyWebEntries(local, remote, airport)
     val deleted = local.deletedFlightIDs() + remote.deletedFlightIDs()
     val combined = deleted + deleted.mapNotNull(aliases::get)
@@ -495,7 +505,7 @@ internal fun editBook(book: JSONObject, entries: List<Entry>, updateExisting: Bo
             current?.objectValue("replacement")
         }
         val previous = originals.objects().associateBy { it.text("id") }.toMutableMap()
-        val deleted = if (simulator) emptySet() else book.excludedFlightIDs()
+        val deleted = if (simulator) book.deletedFlightIDs() else book.excludedFlightIDs()
         val protected = if (simulator || userEdited) emptySet() else versions.objects().filter { it.isManualFlightEdit() && !it.isRosterControl() }
             .map { it.objectValue("replacement").text("id") }.toSet()
         items.filterNot { it.id in deleted || it.id in protected }.forEach { entry ->
@@ -522,4 +532,38 @@ internal fun java.io.InputStream.readBounded(limit: Int): ByteArray {
         output.write(buffer, 0, count)
     }
     return output.toByteArray()
+}
+
+
+// Uses the same deterministic replacement identity as iOS and syncs the deletion with the new entry.
+internal fun conversionID(source: Entry): String {
+    val bytes = digest("jlogbook-entry-conversion/${source.key}".toByteArray()).copyOf(16)
+    bytes[6] = ((bytes[6].toInt() and 15) or 128).toByte()
+    bytes[8] = ((bytes[8].toInt() and 63) or 128).toByte()
+    val value = java.nio.ByteBuffer.wrap(bytes)
+    return UUID(value.long, value.long).toString().uppercase(Locale.ROOT)
+}
+
+internal fun conversionDraft(source: Entry): Entry {
+    val times = json("instructorMinutes" to source.instructor.takeIf { it > 0 },
+        "capacities" to JSONArray(source.allocations.flatMap { (key, value) ->
+            listOf(key, json("minutes" to value.whole("minutes")))
+        }))
+    val id = conversionID(source)
+    val date = source.date ?: LocalDate.now(UTC)
+    val start = source.off
+    val raw = json("id" to id, "aircraftType" to source.type, "recordedAt" to Instant.now().apple())
+    if (!source.simulator) {
+        val location = source.origin.takeIf { source.segments.size == 1 && it == source.destination }
+        return Entry(true, raw.put("start", (start ?: date.atStartOfDay().toInstant(UTC)).apple())
+            .put("dateOnly", start == null).put("loggedMinutes", source.block)
+            .put("activity", listOf(source.number, source.details.text("remarks")).filter(String::isNotBlank).joinToString(" · "))
+            .put("location", location).put("pilotTimes", times)
+            .put("conditions", source.conditions.takeUnless { source.details.objectValue("blockLight").optBoolean("isEstimated") }))
+    }
+    if (start != null && !source.raw.optBoolean("dateOnly")) {
+        raw.put("offBlock", start.apple()).put("onBlock", start.plusSeconds(source.block * 60L).apple())
+    } else raw.put("loggedBlock", json("date" to date.apple(), "minutes" to source.block))
+    return Entry(false, raw.put("details", json("pilotTimes" to times,
+        "remarks" to listOf(source.activity, source.raw.text("location")).filter(String::isNotBlank).joinToString(" · "))))
 }

@@ -3,8 +3,11 @@ package com.example.jlogbook
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
@@ -12,6 +15,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import org.json.JSONObject
@@ -24,40 +31,50 @@ import java.time.LocalDate
         if (state.webEnabled) state.checkIPadConnection()
     }
     FlowPage {
-        Panel {
-            PanelTitle("Backup, Export & Device Sync", "backup")
-            ButtonTile(
-                if (state.pairedIPad) "Connected to iPad" else "Connect iPad",
-                if (state.pairedIPad) "check" else "devices",
-                modifier = if (state.pairedIPad) Modifier.fillMaxWidth() else Modifier.fillMaxWidth()
-                    .border(1.dp, p.tint.copy(alpha = 0.72f), RoundedCornerShape(11.dp)),
-                primary = false,
-                color = if (state.pairedIPad) p.green.copy(alpha = 0.16f) else p.surface,
-                foreground = p.green.takeIf { state.pairedIPad }
-            ) { open(Screen("device-sync")) }
+        SettingsDisclosure("Backup & Export", "backup") {
             OpenRow("Logbook backups", symbol = "backup") { open(Screen("backups")) }
             OpenRow("Logbook export", symbol = "import") { open(Screen("exports")) }
         }
-        Panel(edge = if (state.webEnabled) p.green.copy(alpha = 0.5f) else p.border) {
-            PanelTitle("Web access", "globe") {
-                Txt(if (state.webEnabled) "Enabled" else "Disabled", 12, bold = true, color = if (state.webEnabled) p.green else p.muted)
-            }
-            Txt("jtools.com.au/JLogbook", 13, color = p.muted)
+        SettingsDisclosure("Web access", "globe", expandedByDefault = true,
+            status = if (state.webEnabled) "Enabled" else "Disabled",
+            statusColor = if (state.webEnabled) p.green else p.muted) {
             if (state.webEnabled) {
                 state.lastSync?.let { ValueRow("Last synced", "${it.day().label()} ${it.clock()} UTC") }
                 ButtonTile("Sync now", "down") { state.sync() }
-                if (state.pendingSync != null) ButtonTile("Review sync conflicts", "filter", primary = false) { open(Screen("conflicts")) }
+                if (state.pendingSync != null) OpenRow("Review sync conflicts", symbol = "filter") { open(Screen("conflicts")) }
             }
-            ButtonTile("Web access settings", "globe", primary = !state.webEnabled) { open(Screen("web")) }
+            OpenRow("Web access settings", symbol = "globe") { open(Screen("web")) }
             if (subscriptionsEnabled) OpenRow("Subscription", symbol = "profile") { open(Screen("subscription")) }
         }
-        Panel {
-            PanelTitle("Aircraft registration lookup", "plane")
-            Txt("Find missing aircraft registrations for synced roster flights.", 13, color = p.muted)
+        SettingsDisclosure("Connected Apps & Devices", "devices", expandedByDefault = true) {
+            val rosterConnected = state.jRosterConnected || state.managedJRosterOnIPad != null
+            val rosterTitle = when {
+                rosterConnected -> "JRoster connected"
+                state.jRosterAwaitingApproval -> "JRoster approval pending"
+                else -> "Connect JRoster"
+            }
+            val iPadConnected = state.webEnabled && state.pairedIPad
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ConnectionTile(rosterTitle, R.drawable.jroster_icon, rosterConnected, Modifier.weight(1f)) {
+                    open(Screen("jroster"))
+                }
+                ConnectionTile(if (iPadConnected) "iPad connected" else "Connect iPad", R.drawable.jlogbook_logo, iPadConnected, Modifier.weight(1f)) {
+                    open(Screen("device-sync"))
+                }
+            }
+        }
+        SettingsDisclosure("Aircraft registration lookup", "plane", expandedByDefault = true) {
             ButtonTile("Rego Sync", "search") { open(Screen("rego")) }
         }
-        Panel {
-            PanelTitle("Master Reset", "settings", p.warning)
+        SettingsDisclosure("Opening totals", "book") {
+            val balance = state.book.optJSONObject("openingBalance")
+            if (balance != null) {
+                ValueRow("Flight time", "${hours(balance.list("aircraft").sumOf(::openingFlightMinutes))} h")
+                ValueRow("Simulator time", "${hours(balance.list("simulators").sumOf { it.whole("minutes") })} h")
+            }
+            OpenRow(if (balance == null) "Add opening totals" else "Edit opening totals", symbol = "book") { open(Screen("opening-totals")) }
+        }
+        SettingsDisclosure("Master Reset", "settings", titleColor = p.warning) {
             ButtonTile("Clear flights and simulator sessions", "plane", primary = false, foreground = p.warning) {
                 state.message = Message("Clear flights and simulator sessions?",
                     "This clears flights, simulator sessions, their corrections and carried-forward hours on this device. Your profile, career progression and saved sign-ins stay in place. Automatic backup and device sync turn off on this device, and existing online copies stay available.",
@@ -68,6 +85,49 @@ import java.time.LocalDate
                     "backup", "Erase Local Data", "Cancel", { state.replaceWithEmpty() }, true)
             }
         }
+    }
+}
+
+@Composable private fun SettingsDisclosure(
+    title: String, symbol: String, expandedByDefault: Boolean = false, status: String? = null,
+    statusColor: androidx.compose.ui.graphics.Color = PaletteNow.current.muted,
+    titleColor: androidx.compose.ui.graphics.Color = PaletteNow.current.tint,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val p = PaletteNow.current
+    var expanded by rememberSaveable { mutableStateOf(expandedByDefault) }
+    Panel {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button) { expanded = !expanded }.heightIn(min = 42.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            PanelTitle(title, symbol, titleColor) {
+                status?.let { Txt(it, 12, color = statusColor, bold = true) }
+                Glyph(if (expanded) "down" else "next", p.faint, Modifier.size(16.dp))
+            }
+        }
+        if (expanded) content()
+    }
+}
+
+@Composable private fun ConnectionTile(
+    title: String, @DrawableRes artwork: Int, connected: Boolean, modifier: Modifier, onTap: () -> Unit
+) {
+    val p = PaletteNow.current
+    val color = if (connected) p.green else p.tint
+    val shape = RoundedCornerShape(11.dp)
+    Column(
+        modifier.fillMaxHeight().heightIn(min = 60.dp)
+            .clip(shape)
+            .background(color.copy(alpha = if (connected) 0.24f else 0.10f))
+            .border(1.dp, color.copy(alpha = 0.16f), shape)
+            .clickable(role = Role.Button, onClick = onTap)
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)
+    ) {
+        Image(painterResource(artwork), contentDescription = null,
+            modifier = Modifier.size(24.dp).clip(RoundedCornerShape(5.dp)))
+        Txt(title, 13, bold = true, color = color, alignment = TextAlign.Center)
     }
 }
 
@@ -151,7 +211,7 @@ import java.time.LocalDate
     }
 }
 
-@Composable private fun CodeCard(code: String, title: String, subtitle: String) {
+@Composable internal fun CodeCard(code: String, title: String, subtitle: String) {
     val p = PaletteNow.current
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth().background(p.inset, RoundedCornerShape(14.dp)).padding(14.dp),
@@ -188,7 +248,7 @@ import java.time.LocalDate
                 Txt("Generate a four-digit code on this phone. You’ll approve it on your iPad, where your logbook is already syncing.", color = p.muted)
                 ButtonTile("Generate Linking Code", "plus") { state.startPair() }
             } else if (draft.identifier == null) {
-                Txt("On your iPad, open JLogbook → Settings → Connect Phone. Tap Enter Linking Code, enter this code, then review and approve the request.", color = p.muted)
+                Txt("On your iPad, open JLogbook → Settings → Connected Apps & Devices → Connect Phone. Tap Enter Linking Code, enter this code, then review and approve the request.", color = p.muted)
                 CodeCard(draft.code, "Device linking code", if (remaining > 0) "Expires in ${remaining / 60}:${"%02d".format(remaining % 60)}" else "Checking approval")
                 Txt("Waiting for approval", 13, bold = true, color = p.warning)
                 ButtonTile("Generate a new code", primary = false) { state.startPair() }
@@ -261,7 +321,7 @@ private suspend fun LogbookState.checkIPadConnection() {
         } else {
             Panel {
                 PanelTitle("Enter Linking Code", "devices")
-                Txt("On your iPad, open Settings → Connect Phone → Connect to Phone Logbook and generate a four-digit code.", color = p.muted)
+                Txt("On your iPad, open Settings → Connected Apps & Devices → Connect Phone → Connect to Phone Logbook and generate a four-digit code.", color = p.muted)
                 Input("Four-digit linking code", code, { code = it.filter { digit -> digit in '0'..'9' }.take(4) }, keyboard = digitsKeyboard)
                 ButtonTile("Review linking request", "check", enabled = checked && code.length == 4) {
                     state.webAction("Checking linking code…", "device-link-preview", json("code" to code)) { request ->
@@ -429,14 +489,28 @@ private suspend fun LogbookState.checkIPadConnection() {
     var showCode by remember { mutableStateOf(false) }
     var available by remember { mutableStateOf<List<JSONObject>?>(null) }
     SheetPage("Cloud Backup", "backup", close) {
+        state.iPadCloudBackupSettings?.let { linked ->
+            val p = PaletteNow.current
+            Panel {
+                PanelTitle("iPad cloud backup", "backup")
+                val status = when {
+                    linked.automatic -> "Automatic backups on"
+                    linked.connected -> "Automatic backups off"
+                    else -> "Cloud backup off"
+                }
+                Txt(status, bold = true, color = if (linked.automatic) p.green else p.text)
+                Txt("Managed in JLogbook Settings on your iPad.", 13, color = p.muted)
+            }
+        }
         Panel {
             PanelTitle(if (state.cloudConnected) "Cloud Backup connected" else "Encrypted Cloud Backup", "backup")
             if (state.cloudConnected) {
                 ButtonTile("Back up now", "backup") { state.cloudSave() }
                 ToggleRow("Automatic cloud backups", state.automaticCloud) { state.setAutoCloud(it) }
+                Txt("Up to ten cloud backups, with at least 24 hours between backups.", 13, color = PaletteNow.current.muted)
                 ButtonTile("View backup versions", "clock", primary = false) { state.cloudVersions { available = it } }
                 ButtonTile(if (showCode) "Hide recovery code" else "Show recovery code", primary = false) { showCode = !showCode }
-                if (showCode) state.cloudRecoveryCode?.let { CodeCard(it, "Cloud recovery code", "Keep this code somewhere private.") }
+                if (showCode) state.cloudRecoveryCode?.let { CodeCard(it, "Cloud recovery code", "Save this case-sensitive code in a password manager.") }
                 ButtonTile("Disconnect Cloud Backup", primary = false) {
                     state.message = Message("Disconnect Cloud Backup?", "Backups remain in your cloud account.", "backup", "Disconnect", "Cancel", { state.cloudDisconnect() })
                 }

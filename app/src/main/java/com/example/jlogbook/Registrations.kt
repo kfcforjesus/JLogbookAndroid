@@ -11,6 +11,7 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZoneOffset.UTC
 import java.time.temporal.ChronoUnit
+import java.io.IOException
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutionException
@@ -75,7 +76,8 @@ internal enum class RegistrationStage(val detail: String) {
     ADSB("Searching historical ADS-B tracks."),
     SYDNEY("Checking Australian movement and tracking records."),
     RADIO("Checking historical radio reports."),
-    RAW("Matching raw ADS-B departures and official aircraft addresses.")
+    RAW("Matching raw ADS-B departures and official aircraft addresses."),
+    SUBSCRIPTIONS("Checking enabled flight history subscriptions.")
 }
 
 internal data class RegistrationProgress(val stage: RegistrationStage, val matches: List<Entry>,
@@ -174,13 +176,15 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
 
     // Checks new sectors and retries saved sectors inside the roster dates being downloaded.
     fun rosterImport(saved: List<Entry>, archive: List<Movement>, incoming: List<Entry>, coveredDays: Set<LocalDate>,
-                     now: Instant = Instant.now(), onProgress: (RegistrationProgress) -> Unit = {}): List<Entry> {
+                     now: Instant = Instant.now(), providers: Map<Provider, ProviderAccess> = emptyMap(),
+                     onProgress: (RegistrationProgress) -> Unit = {}): List<Entry> {
         val incomingIDs = incoming.map(Entry::id).toSet()
         val savedInScope = saved.filter { !it.simulator &&
             (rosterDate(it) in coveredDays || (it.rosterSourceID() ?: it.id) in incomingIDs) }
         val savedIDs = saved.flatMap { listOfNotNull(it.id, it.rosterSourceID()) }.toSet()
         val newFlights = incoming.filterNot { it.id in savedIDs }
-        return matchArchives(saved + newFlights, archive, newFlights + savedInScope, automatic = true, now = now, onProgress = onProgress)
+        return matchArchives(saved + newFlights, archive, newFlights + savedInScope, automatic = true,
+            now = now, onProgress = onProgress, providers = providers)
     }
 
     private fun bundledEvidence(entries: List<Entry>): List<Movement> {
@@ -301,12 +305,14 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
             .map { setRegistration(it, it.registration) }
     }
 
-    fun openArchive(entries: List<Entry>, localArchive: List<Movement>): List<Entry> =
-        matchArchives(entries, localArchive, entries, automatic = false, now = Instant.now())
+    fun openArchive(entries: List<Entry>, localArchive: List<Movement>, wanted: List<Entry> = entries,
+                    onProgress: (RegistrationProgress) -> Unit = {}): List<Entry> =
+        matchArchives(entries, localArchive, wanted, automatic = false, now = Instant.now(), onProgress)
 
     // Applies the same archive stages for a roster sync and for a manual registration sync.
     private fun matchArchives(entries: List<Entry>, localArchive: List<Movement>, wanted: List<Entry>,
-                              automatic: Boolean, now: Instant, onProgress: (RegistrationProgress) -> Unit = {}): List<Entry> {
+                              automatic: Boolean, now: Instant, onProgress: (RegistrationProgress) -> Unit = {},
+                              providers: Map<Provider, ProviderAccess> = emptyMap()): List<Entry> {
         val original = entries.filterNot(Entry::simulator).distinctBy(Entry::id)
         val flights = original.associateBy(Entry::id).toMutableMap()
         val byNumber = original.groupBy { normalizeNumber(it.number) }
@@ -379,6 +385,33 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
         rawHistory.lookup(missing(), flights.values.toList(), ::position, ::airport, ::rosterDate, now) { matches, completed, total ->
             mark(matches)
             update(RegistrationStage.RAW, completed, total)
+        }
+        val history = ProviderMovements(transport)
+        for ((provider, access) in providers) {
+            val targets = missing()
+            val plan = providerPlan(provider, targets).sortedByDescending(ProviderQuery::date)
+            if (plan.isEmpty()) continue
+            val cohorts = flights.values.groupBy { normalizeNumber(it.number) }
+            update(RegistrationStage.SUBSCRIPTIONS, 0, plan.size)
+            for ((index, query) in plan.withIndex()) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                val evidence = try {
+                    history.read(provider, query, access)
+                } catch (_: ServiceError) {
+                    break
+                } catch (_: IOException) {
+                    break
+                } catch (_: IllegalArgumentException) {
+                    break
+                } catch (_: org.json.JSONException) {
+                    break
+                }
+                val candidatesForNumber = cohorts[query.number].orEmpty().map { flights.getValue(it.id) }
+                mark(directlyMatched(candidatesForNumber, evidence.map {
+                    it.copy(requiresArrival = it.arrival != null && it.destination.isNotBlank())
+                }, blocked))
+                update(RegistrationStage.SUBSCRIPTIONS, index + 1, plan.size)
+            }
         }
         if (!automatic) mark(inferRegistrations(flights.values.toList(), emptyList()).filter { it.registration.isNotBlank() })
         return found.values.toList()
@@ -482,7 +515,8 @@ internal class RegistrationLookup(context: Context, private val transport: Trans
     fun providerPlan(provider: Provider, entries: List<Entry>): List<ProviderQuery> = entries.filter {
         !it.simulator && it.registration.isBlank() && it.off != null && normalizeNumber(it.number).matches(Regex("JQ[0-9]{1,4}"))
     }.mapNotNull { entry ->
-        val zone = zones.text(entry.origin).takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: UTC
+        val zone = zones.text(iataByICAO[entry.origin] ?: entry.origin)
+            .takeIf(String::isNotBlank)?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: UTC
         val date = entry.off?.atZone(zone)?.toLocalDate() ?: return@mapNotNull null
         ProviderQuery(normalizeNumber(entry.number), date, zone).takeIf { date >= provider.firstDate }
     }.distinct()
@@ -674,6 +708,7 @@ internal fun setRegistration(entry: Entry, value: String): Entry {
 
 @Composable private fun ProviderPanel(provider: Provider, state: LogbookState, check: (ProviderAccess) -> Unit) {
     var saved by remember { mutableStateOf(state.providerAccess(provider)) }
+    var useInSync by remember { mutableStateOf(state.providerEnabledForSync(provider)) }
     var key by remember { mutableStateOf("") }
     var id by remember { mutableStateOf("") }
     Panel {
@@ -688,8 +723,16 @@ internal fun setRegistration(entry: Entry, value: String): Entry {
             key = ""
         }
         saved?.let { access ->
+            ToggleRow("Use during roster sync", useInSync, "Checks missing registrations and may count toward your provider’s usage limits.") {
+                state.setProviderEnabledForSync(provider, it)
+                useInSync = state.providerEnabledForSync(provider)
+            }
             ButtonTile("Check historical coverage", "search", primary = false) { check(access) }
-            ButtonTile("Disconnect", primary = false) { state.saveProviderAccess(provider, null); saved = null }
+            ButtonTile("Disconnect", primary = false) {
+                state.saveProviderAccess(provider, null)
+                saved = state.providerAccess(provider)
+                useInSync = state.providerEnabledForSync(provider)
+            }
         }
     }
 }

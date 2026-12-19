@@ -11,6 +11,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -146,7 +148,7 @@ private data class Totals(val flights: List<Entry>, val simulator: List<Entry>, 
     val day get() = flights.sumOf { flight -> flight.night?.let { flight.block - it } ?: 0 } + opening.day
     val night get() = flights.sumOf { it.night ?: 0 } + opening.night
     val instrument get() = flights.sumOf { it.instrument } + opening.instrument
-    val simulatorInstrument get() = simulator.sumOf { it.instrument } + opening.sim
+    val simulatorInstrument get() = simulator.sumOf { it.instrument } + opening.simulator.sumOf(::openingSimulatorInstrument)
     val simulatorTime get() = simulator.sumOf { it.block } + flights.sumOf { it.details.objectValue("logTen").whole("simulatorMinutes") } + opening.sim
     val crossCountry get() = flights.sumOf { flight -> flight.allocations.values.sumOf { it.whole("crossCountryMinutes") } }
     val commandCross get() = flights.sumOf { flight -> listOf("pic", "picus").sumOf { flight.allocations[it]?.whole("crossCountryMinutes") ?: 0 } }
@@ -255,7 +257,10 @@ private fun compute(entries: List<Entry>, book: JSONObject, period: Period, grou
                     when (section) {
                         "Summary" -> Traditional(totals)
                         "Experience" -> Experience(totals)
-                        else -> Overview(totals, period.title)
+                        else -> {
+                            Overview(totals, period.title)
+                            FlightTimeHistory(totals, period)
+                        }
                     }
                 }
             }
@@ -313,6 +318,109 @@ private fun compute(entries: List<Entry>, book: JSONObject, period: Period, grou
                 MetricValue(title, amount?.let { hours(it) + " h" })
                 if (amount == null) MetricPlaceholder(height = 6.dp)
                 else Meter(amount.toFloat() / (totals?.block ?: 0).coerceAtLeast(1))
+            }
+        }
+    }
+}
+
+internal data class FlightTimeReading(val day: LocalDate, val minutes: Int)
+
+// Dated totals include opening hours only for the all-time period.
+internal fun cumulativeFlightTime(flights: List<Entry>, period: Period, openingMinutes: Int,
+                                  today: LocalDate = LocalDate.now(UTC)): List<FlightTimeReading> {
+    val days = flights.filterNot(Entry::simulator).mapNotNull { flight -> flight.date?.let { it to flight.block } }
+        .groupBy({ it.first }, { it.second }).mapValues { (_, minutes) -> minutes.sum() }.toSortedMap()
+    if (days.isEmpty()) return emptyList()
+    val (start, end) = when (period.kind) {
+        "Year" -> LocalDate.of(period.year, 1, 1) to LocalDate.of(period.year, 12, 31)
+        "Month" -> YearMonth.of(period.year, period.month).let { it.atDay(1) to it.atEndOfMonth() }
+        "Last 6 months" -> today.minusMonths(6) to today
+        else -> days.firstKey() to days.lastKey()
+    }
+    var total = openingMinutes
+    return buildList {
+        add(FlightTimeReading(minOf(start, days.firstKey().minusDays(1)), total))
+        days.forEach { (day, minutes) ->
+            total += minutes
+            add(FlightTimeReading(day, total))
+        }
+        val cutoff = minOf(today, end)
+        if (cutoff > days.lastKey()) add(FlightTimeReading(cutoff, total))
+    }
+}
+
+@Composable private fun FlightTimeHistory(totals: Totals?, period: Period) {
+    val p = PaletteNow.current
+    val readings = metricResult(totals, period) {
+        totals?.let { cumulativeFlightTime(it.flights, period, it.opening.day + it.opening.night) }.orEmpty()
+    }
+    var selection by remember(readings) { mutableStateOf<FlightTimeReading?>(null) }
+    Panel {
+        PanelTitle("Cumulative flight time", "chart")
+        if (totals == null || readings == null) {
+            MetricPlaceholder(Modifier.width(96.dp), 26.dp)
+            MetricChartPlaceholder()
+        } else if (readings.isEmpty()) {
+            Txt("No matching flights", 13, color = p.muted)
+        } else {
+            val current = selection ?: readings.last()
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Txt("${hours(current.minutes)} h", 24, Modifier.weight(1f), bold = true)
+                Txt(current.day.label(), 12, color = p.muted)
+            }
+            val maxMinutes = (readings.last().minutes * 1.08).toInt().coerceAtLeast(1)
+            val firstDay = readings.first().day.toEpochDay()
+            val span = (readings.last().day.toEpochDay() - firstDay).coerceAtLeast(1)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.height(160.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                    (4 downTo 0).forEach { tick -> Txt("${hours((maxMinutes.toLong() * tick / 4).toInt())} h", 10, color = p.muted) }
+                }
+                Canvas(Modifier.weight(1f).height(160.dp)
+                    .semantics { contentDescription = "Cumulative flight time chart" }
+                    .pointerInput(readings) {
+                        detectTapGestures { point ->
+                            val day = firstDay + (point.x / size.width * span).toLong()
+                            selection = readings.lastOrNull { it.day.toEpochDay() <= day }
+                        }
+                    }) {
+                    fun point(reading: FlightTimeReading) = Offset(
+                        (reading.day.toEpochDay() - firstDay).toFloat() / span * size.width,
+                        size.height - reading.minutes.toFloat() / maxMinutes * size.height
+                    )
+                    repeat(5) { tick ->
+                        val y = size.height * tick / 4
+                        drawLine(p.border, Offset(0f, y), Offset(size.width, y))
+                    }
+                    val start = point(readings.first())
+                    val line = Path().apply {
+                        moveTo(start.x, start.y)
+                        var previous = start
+                        readings.drop(1).forEach { reading ->
+                            val next = point(reading)
+                            lineTo(next.x, previous.y)
+                            lineTo(next.x, next.y)
+                            previous = next
+                        }
+                    }
+                    val end = point(readings.last())
+                    val area = Path().apply {
+                        addPath(line)
+                        lineTo(end.x, size.height)
+                        lineTo(start.x, size.height)
+                        close()
+                    }
+                    drawPath(area, Brush.verticalGradient(listOf(p.tint.copy(alpha = 0.24f), p.tint.copy(alpha = 0.025f))))
+                    drawPath(line, p.tint, style = Stroke(width = 2.dp.toPx()))
+                    selection?.let { reading ->
+                        val selected = point(reading)
+                        drawLine(p.tint.copy(alpha = 0.5f), Offset(selected.x, 0f), Offset(selected.x, size.height))
+                        drawCircle(p.tint, 3.5.dp.toPx(), selected)
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Txt(readings.first().day.label(), 10, color = p.muted)
+                Txt(readings.last().day.label(), 10, color = p.muted)
             }
         }
     }

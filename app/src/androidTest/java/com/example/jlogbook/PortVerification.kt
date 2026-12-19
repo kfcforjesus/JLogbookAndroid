@@ -16,6 +16,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.time.Instant
 import java.time.LocalDate
 
 @RunWith(AndroidJUnit4::class)
@@ -354,18 +355,44 @@ class PortVerification {
         val key = CloudKey.fresh()
         val payload = json("version" to 1, "logbook" to backup(book), "preferences" to json("nightMode" to true, "usesCirium" to false))
         val encrypted = key.seal(payload)
+        assertTrue(encrypted.size < payload.toString().toByteArray().size)
         assertTrue(CloudKey.read(key.code).open(encrypted).same(payload))
         assertFalse(runCatching { CloudKey.fresh().open(encrypted) }.isSuccess)
+    }
+
+    @Test fun backupCooldownCarriesServerRetryTime() {
+        val retryAt = java.time.Instant.parse("2026-12-20T08:00:00Z")
+        val transport = object : Transport() {
+            override fun call(url: String, method: String, headers: Map<String, String>, body: ByteArray?,
+                              limit: Int, timeout: Int, prefixOnly: Boolean): Reply =
+                Reply(429, json("error" to "backup_interval", "retryAt" to retryAt.toString()).toString().toByteArray())
+        }
+        val error = runCatching { CloudApi(transport).upload(CloudKey.fresh(), json("version" to 1)) }.exceptionOrNull()
+        assertTrue(error is CloudBackupLimit)
+        assertEquals(retryAt, (error as CloudBackupLimit).retryAt)
     }
 
     @Test fun opensSwiftCryptoKitBackupAndReadsRegistrationArchive() {
         // Deterministic fixture produced by Swift CryptoKit with the same labels and envelope as iOS.
         val recovery = "JL1-00010203-04050607-08090A0B-0C0D0E0F-10111213-14151617-18191A1B-1C1D1E1F"
-        val key = CloudKey.read(recovery)
+        val legacyKey = CloudKey.read(recovery)
+        val compact = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        assertEquals(compact, legacyKey.code)
+        val key = CloudKey.read(compact.chunked(15).joinToString("\n"))
+        assertEquals(legacyKey.bearer, key.bearer)
+        assertEquals(compact, CloudKey.read(key.storedCode).code)
+        assertFalse(runCatching { CloudKey.read(compact.take(10)) }.isSuccess)
+        assertFalse(runCatching { CloudKey.read(compact.dropLast(1) + "9") }.isSuccess)
         assertEquals("1f520f17c044d400a91090bbb2793590e8b417ca58df1825a31a85c5a993cff8", key.bearer)
         val testContext = InstrumentationRegistry.getInstrumentation().context
         val encrypted = testContext.assets.open("swift-cloud-backup.bin").use { it.readBytes() }
         val snapshot = key.open(encrypted)
+        val compressed = testContext.assets.open("swift-compressed-cloud-backup.bin").use { it.readBytes() }
+        assertTrue(compressed.size < encrypted.size)
+        assertTrue(key.open(compressed).same(snapshot))
+        val androidBackup = key.seal(snapshot)
+        assertTrue(androidBackup.size < encrypted.size)
+        assertTrue(key.open(androidBackup).same(snapshot))
         assertTrue(snapshot.getJSONObject("preferences").getBoolean("nightMode"))
         val archive = android.util.Base64.decode(snapshot.getString("registrationArchive"), android.util.Base64.DEFAULT)
         validateRegistrationBackup(archive)
@@ -668,8 +695,16 @@ class PortVerification {
     }
 
     @Test fun combinedRosterRetriesSeventyTwoThenTwentyFourPeriodsAndKeepsVerifiedCoverage() {
+        verifyCombinedRoster(partial = false)
+    }
+
+    @Test fun partialRosterRetriesOnlyTheMissingPeriodAndKeepsTwentyThree() {
+        verifyCombinedRoster(partial = true)
+    }
+
+    private fun verifyCombinedRoster(partial: Boolean) {
         val firstMonth = LocalDate.of(2016, 1, 1)
-        val periods = (0L until 100L).map { firstMonth.plusMonths(it) }
+        val periods = (0L until if (partial) 24L else 100L).map { firstMonth.plusMonths(it) }
         val basic = java.time.format.DateTimeFormatter.BASIC_ISO_DATE
         val printed = java.time.format.DateTimeFormatter.ofPattern("ddMMMyy", java.util.Locale.US)
         val requested = mutableListOf<Int>()
@@ -710,14 +745,18 @@ class PortVerification {
                         Reply(200, "<table><tr><td>Roster time mode</td><td>UTC</td></tr></table>".toByteArray())
                     "/CWP_WA/CWP_Perma.aspx" -> Reply(200, byteArrayOf())
                     "/CWP_WA/CWP_WindowRosterPDF.aspx" -> {
-                        assertEquals(300_000, timeout)
                         val dates = request.query.substringAfter("RosterDate=").substringBefore('&').split('-')
                         val start = LocalDate.parse(dates.first(), basic)
                         val end = LocalDate.parse(dates.last(), basic)
                         val selected = periods.filter { it in start..end }
                         requested += selected.size
-                        if (selected.size in listOf(100, 28)) Reply(302, byteArrayOf(), login)
-                        else Reply(200, pdf(selected))
+                        if (selected.size > 1) assertEquals(300_000, timeout)
+                        when {
+                            partial && selected.size == 1 -> Reply(404, byteArrayOf())
+                            partial -> Reply(200, pdf(selected.filterNot { it == periods[10] }))
+                            selected.size in listOf(100, 28) -> Reply(302, byteArrayOf(), login)
+                            else -> Reply(200, pdf(selected))
+                        }
                     }
                     else -> throw AssertionError("Unexpected fixture request")
                 }
@@ -725,10 +764,17 @@ class PortVerification {
         }
         val review = CwpService(context, transport).download("fixture", "test", CwpRange.ALL, null, false,
             JSONObject(), emptyList()) { it.section?.let { section -> verified += section.verified } }
-        assertEquals(listOf(100, 72, 28, 24, 4), requested)
-        assertEquals(3, logins)
-        assertEquals(periods.toSet(), review.coveredRosterDates)
-        assertEquals(listOf(0, 72, 96, 100), verified.distinct())
+        if (partial) {
+            assertEquals(listOf(24, 1), requested)
+            assertEquals((periods - periods[10]).toSet(), review.coveredRosterDates)
+            assertEquals(listOf(periods[10] to periods[10].plusMonths(1).minusDays(1)), review.missingRosterPeriods)
+        } else {
+            assertEquals(listOf(100, 72, 28, 24, 4), requested)
+            assertEquals(3, logins)
+            assertEquals(periods.toSet(), review.coveredRosterDates)
+            assertEquals(listOf(0, 72, 96, 100), verified.distinct())
+            assertTrue(review.missingRosterPeriods.isEmpty())
+        }
     }
 
     @Test fun combinedPdfReportsWaitsAndStopsAtTheDeadline() {
@@ -783,6 +829,53 @@ class PortVerification {
         assertTrue(ambiguous.entries.isEmpty())
         assertTrue(ambiguous.links.isEmpty())
         assertEquals(1, ambiguous.warnings.size)
+    }
+
+    @Test fun externalImportAfterCwpFillsOnlyBlanksAndKeepsOneSector() {
+        val start = Instant.parse("2025-03-04T11:00:00Z")
+        val saved = Entry(false, sample().raw.copy().put("id", "20151|JQ520|SYD|MEL|0")
+            .put("origin", "SYD").put("destination", "MEL")
+            .put("offBlock", start.apple()).put("onBlock", start.plusSeconds(3600).apple())
+            .put("details", json("picName" to "Saved Pilot", "remarks" to "Saved note")).put("registration", ""))
+        val imported = saved.copy(raw = saved.raw.copy().put("id", uuid())
+            .put("registration", "VH-VQG").put("details", json("picName" to "Export Pilot",
+                "copilotName" to "New Copilot", "remarks" to "Export note")))
+        val review = reconcileExternalImports(ImportReview(listOf(imported)), listOf(saved)) { it }
+        assertTrue(review.entries.isEmpty())
+        val link = review.externalLinks.single()
+        val merged = saved.fillingImportedBlanks(link.source)
+        assertEquals(saved.id, merged.id)
+        assertEquals("VH-VQG", merged.registration)
+        assertEquals("Saved Pilot", merged.pic)
+        assertEquals("New Copilot", merged.copilot)
+        assertEquals("Saved note", merged.details.text("remarks"))
+    }
+
+    @Test fun dynamicLogTenOffersDayNightAndCreditWithoutOverwritingRecordedFields() = runBlocking {
+        val engine = withContext(Dispatchers.Main) { LocalInterchange(context) }
+        val csv = """
+            Date,Total Time,Night,PIC/P1 Crew,SIC/P2 Crew,Flight Number,From,To,Out,In,Aircraft ID,Aircraft Type
+            2025-03-04,1:00,,Another Pilot,S. Jones,JQ501,SYD,MEL,1100,1200,VWQ,A321 NEO
+            2025-03-05,1:00,0:00,S. Jones,Another Pilot,JQ502,MEL,SYD,1100,1200,VWQ,A321 NEO
+        """.trimIndent()
+        try {
+            val review = withContext(Dispatchers.Main) { engine.import(csv.toByteArray(), emptyList()) }
+            assertEquals("LogTen Dynamic Export", review.sourceFormat)
+            assertEquals(2, review.entries.size)
+            val first = review.entries[0]
+            assertEquals(null, first.night)
+            assertEquals(null, first.off)
+            val proposal = requireNotNull(importCorrection(first, "Sam Jones", FlightLight(context)))
+            assertTrue(proposal.needsUtc)
+            assertEquals("copilot", proposal.credit)
+            val corrected = requireNotNull(proposal.apply(aircraft = true, daylight = true, capacity = true, utc = true))
+            assertEquals("A321 CEO", corrected.type)
+            assertEquals("VH-VWQ", corrected.registration)
+            assertEquals(60, corrected.allocations.getValue("copilot").whole("minutes"))
+            assertEquals(60, corrected.night)
+            assertEquals(Instant.parse("2025-03-04T11:00:00Z"), corrected.off)
+            assertEquals(0, review.entries[1].night)
+        } finally { withContext(Dispatchers.Main) { engine.close() } }
     }
 
     @Test fun logTenMixedRowPreservesBothFlightAndSimTime() = runBlocking {
@@ -918,21 +1011,23 @@ class PortVerification {
         draw(140f, 34f to "13SAT", 108f to "JQ520", 154f to "0600", 179f to "SYD", 212f to "0700", 245f to "MEL",
             281f to "0830", 308f to "0900", 339f to "320")
         draw(159f, 34f to "14SUN", 72f to "T", 108f to "ETS", 179f to "MEL", 212f to "0700", 245f to "MEL", 281f to "1100")
+        draw(178f, 34f to "15MON", 72f to "T", 108f to "A06", 179f to "MEL", 212f to "0700", 245f to "MEL", 281f to "1100")
         pdf.finishPage(page)
         val bytes = java.io.ByteArrayOutputStream().also { pdf.writeTo(it); pdf.close() }.toByteArray()
         val profile = json("fullName" to "Test Pilot", "companyHistory" to json("confirmedComplete" to true, "joinedFleet" to "Airbus",
             "joinedOn" to LocalDate.of(2019, 1, 1).apple(), "training" to JSONArray(listOf(json(
                 "fleet" to "Airbus", "role" to "First Officer", "startedOn" to LocalDate.of(2019, 1, 1).apple())))))
         val review = CwpService(context).readPdf(bytes, profile, emptyList(), CwpTimeMode.LOCAL)
-        assertEquals(2, review.days.size)
+        assertEquals(3, review.days.size)
         val sector = review.entries.single { !it.simulator }
         assertEquals("JQ520", sector.number)
         assertEquals(90, sector.block)
         assertEquals(90, sector.allocations.getValue("copilot").whole("minutes"))
-        val sim = review.entries.single { it.simulator }
-        assertEquals(240, sim.block)
-        assertEquals("A320 CEO", sim.type)
-        assertEquals("ETS", sim.raw.text("rosterDutyCode"))
+        val simulators = review.entries.filter { it.simulator }.associateBy { it.raw.text("rosterDutyCode") }
+        assertEquals(240, simulators.getValue("ETS").block)
+        assertEquals("", simulators.getValue("ETS").type)
+        assertEquals(240, simulators.getValue("A06").block)
+        assertEquals("A320 CEO", simulators.getValue("A06").type)
     }
 }
 
@@ -951,6 +1046,7 @@ class PhoneScreens {
         phone.onNodeWithText("Routes").performClick()
         phone.onNodeWithText("Find a route").assertIsDisplayed()
         phone.onNodeWithText("Settings").performClick()
+        phone.onNodeWithText("Backup & Export").performClick()
         phone.onNodeWithText("Logbook backups").assertIsDisplayed()
         phone.onNodeWithText("Logbook export").assertIsDisplayed()
         phone.onNodeWithText("Connect iPad").performClick()

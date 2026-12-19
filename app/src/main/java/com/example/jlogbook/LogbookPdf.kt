@@ -110,8 +110,8 @@ private fun openingRow(balance: JSONObject): PrintRow {
             if (index != null) { values[index] += day; values[index + 1] += dark } else values[15] += day + dark
         }
     }
-    values[17] = balance.list("simulators").sumOf { it.whole("minutes") }
-    values[24] = values[17]
+    values[17] = balance.list("simulators").sumOf(::openingSimulatorInstrument)
+    values[24] = balance.list("simulators").sumOf { it.whole("minutes") }
     return PrintRow(List(7) { "" } + ("Opening balance · " + balance.text("source")), values)
 }
 
